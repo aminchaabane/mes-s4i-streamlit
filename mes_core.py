@@ -369,6 +369,8 @@ class Mes:
 
     # --- file d'envoi « stocker puis transmettre » -----------------------------
     def _enqueue(self, kind: str, payload: dict) -> None:
+        if kind == "GOODS_MVT" and not getattr(self.sap, "supports_goods_movements", True):
+            return  # service SAP sans entité de mouvement de stock : rien à transmettre
         self.outbound.append({"message_id": str(uuid.uuid4()), "type": kind,
                               "payload": payload, "etat": "EN ATTENTE", "tentatives": 0,
                               "reponse": "", "cree_le": now(), "maj_le": now()})

@@ -12,6 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import mes_core as core
+from sap_odata import SapODataClient
 
 st.set_page_config(page_title="MES-S4I · prototype", page_icon="🏭", layout="wide")
 
@@ -19,9 +20,35 @@ st.set_page_config(page_title="MES-S4I · prototype", page_icon="🏭", layout="
 # ---------------------------------------------------------------------------
 # État de session
 # ---------------------------------------------------------------------------
+def sap_config() -> dict:
+    """Section [sap] des Secrets Streamlit (.streamlit/secrets.toml ou Streamlit Cloud)."""
+    try:
+        return dict(st.secrets.get("sap", {}))
+    except Exception:  # aucun fichier de secrets
+        return {}
+
+
+SAP_CFG = sap_config()
+REAL_MODE = SAP_CFG.get("mode", "simulation").lower() in ("reel", "réel", "real")
+
+
+def build_real() -> core.Mes:
+    client = SapODataClient(
+        base_url=SAP_CFG["base_url"], user=SAP_CFG["user"], password=SAP_CFG["password"],
+        sap_client=str(SAP_CFG.get("client", "110")),
+        sap_timezone=SAP_CFG.get("timezone", "America/Los_Angeles"),
+        plant=SAP_CFG.get("plant") or None,
+        verify_tls=bool(SAP_CFG.get("verify_tls", True)),
+        timeout=int(SAP_CFG.get("timeout", 30)),
+    )
+    mes = core.Mes(sap=client)
+    mes.sync()
+    return mes
+
+
 def init_state(reset: bool = False) -> None:
     if reset or "mes" not in st.session_state:
-        st.session_state.mes = core.build_demo()
+        st.session_state.mes = build_real() if REAL_MODE else core.build_demo()
         st.session_state.history, st.session_state.downtimes = core.simulate_history()
         st.session_state.flash = None
 
@@ -59,44 +86,67 @@ with st.sidebar:
     page = st.radio("Écran", PAGES, label_visibility="collapsed")
 
     st.divider()
-    st.subheader("Simulateur SAP S/4HANA")
-    sap.available = st.toggle("SAP Gateway disponible", value=sap.available,
-                              help="Désactivez pour simuler une panne : les déclarations "
-                                   "restent dans la file d'envoi et sont reprises plus tard.")
-    hb = mes.heartbeat
-    if hb:
-        age = (datetime.now() - hb["last_run"]).total_seconds()
-        icon = "🟢" if hb["result"] == "OK" and age < 240 else "🔴"
-        st.caption(f"{icon} Dernière synchronisation : {hb['last_run']:%H:%M:%S} "
-                   f"({hb['result']}) — {hb['detail']}")
+    if REAL_MODE:
+        st.subheader("SAP S/4HANA réel")
+        st.caption(f"Service : {SAP_CFG['base_url']} · mandant {SAP_CFG.get('client', '110')}")
+        sap.available = st.toggle("Connexion SAP active", value=sap.available,
+                                  help="Désactivez pour tester la reprise : les déclarations "
+                                       "restent dans la file d'envoi.")
+        if st.button("Tester la connexion", width="stretch"):
+            flash(sap.ping(), "info")
+            st.rerun()
+    else:
+        st.subheader("Simulateur SAP S/4HANA")
+        sap.available = st.toggle("SAP Gateway disponible", value=sap.available,
+                                  help="Désactivez pour simuler une panne : les déclarations "
+                                       "restent dans la file d'envoi et sont reprises plus tard.")
+
+    @st.fragment(run_every=30)
+    def sync_status() -> None:
+        """Minuterie de synchronisation (120 s) tant que la page est ouverte."""
+        hb = mes.heartbeat
+        if REAL_MODE and (not hb or (datetime.now() - hb["last_run"]).total_seconds() >= 120):
+            before = len(mes.updates_log)
+            mes.sync()
+            hb = mes.heartbeat
+            if len(mes.updates_log) != before:
+                st.rerun(scope="app")
+        if hb:
+            age = (datetime.now() - hb["last_run"]).total_seconds()
+            icon = "🟢" if hb["result"] == "OK" and age < 240 else "🔴"
+            st.caption(f"{icon} Dernière synchronisation : {hb['last_run']:%H:%M:%S} "
+                       f"({hb['result']}) — {hb['detail']}")
+
+    sync_status()
     if st.button("🔄 Synchroniser maintenant", width="stretch",
                  help="Équivaut à un passage de la minuterie de la passerelle (120 s) : "
                       "reprise des envois en erreur, puis lecture des OF par OData."):
         flash(mes.sync(), "info")
         st.rerun()
 
-    with st.expander("CO01 : créer un OF dans SAP"):
-        mat = st.selectbox("Article", list(core.MATERIALS),
-                           format_func=lambda m: f"{m} – {core.MATERIALS[m]}")
-        qty = st.number_input("Quantité (EA)", 1, 10, 3)
-        rel = st.checkbox("Libérer immédiatement (REL)", value=True)
-        if st.button("Créer l'OF", width="stretch"):
-            n = sap.create_order(mat, qty, release=rel)
-            flash(f"OF {n} créé dans SAP. Il apparaîtra dans le MES à la prochaine "
-                  "synchronisation.", "info")
-            st.rerun()
-    with st.expander("CO02 : libérer / clôturer (TECO)"):
-        nums = list(sap.orders)
-        sel = st.selectbox("OF", nums, key="sap_of")
-        c1, c2 = st.columns(2)
-        if c1.button("Libérer", width="stretch"):
-            sap.release(sel)
-            flash(f"OF {sel} libéré dans SAP.", "info")
-            st.rerun()
-        if c2.button("TECO", width="stretch"):
-            sap.teco(sel)
-            flash(f"OF {sel} clôturé techniquement dans SAP.", "info")
-            st.rerun()
+    if not REAL_MODE:
+        with st.expander("CO01 : créer un OF dans SAP"):
+            mat = st.selectbox("Article", list(core.MATERIALS),
+                               format_func=lambda m: f"{m} – {core.MATERIALS[m]}")
+            qty = st.number_input("Quantité (EA)", 1, 10, 3)
+            rel = st.checkbox("Libérer immédiatement (REL)", value=True)
+            if st.button("Créer l'OF", width="stretch"):
+                n = sap.create_order(mat, qty, release=rel)
+                flash(f"OF {n} créé dans SAP. Il apparaîtra dans le MES à la prochaine "
+                      "synchronisation.", "info")
+                st.rerun()
+        with st.expander("CO02 : libérer / clôturer (TECO)"):
+            nums = list(sap.orders)
+            sel = st.selectbox("OF", nums, key="sap_of")
+            c1, c2 = st.columns(2)
+            if c1.button("Libérer", width="stretch"):
+                sap.release(sel)
+                flash(f"OF {sel} libéré dans SAP.", "info")
+                st.rerun()
+            if c2.button("TECO", width="stretch"):
+                sap.teco(sel)
+                flash(f"OF {sel} clôturé techniquement dans SAP.", "info")
+                st.rerun()
     st.divider()
     if st.button("Réinitialiser la démonstration", width="stretch"):
         init_state(reset=True)
@@ -136,11 +186,11 @@ def page_dashboard() -> None:
     c[3].metric("Envois en attente vers SAP", pending)
 
     st.dataframe(
-        o[["order_number", "article", "status", "qty_planned", "qty_confirmed", "qty_scrap",
+        o[["order_number", "article", "status"] + (["status_text"] if "status_text" in o else []) + [ "qty_planned", "qty_confirmed", "qty_scrap",
            "unités lancées", "avancement", "écart atelier/SAP", "start_date", "end_date"]],
         hide_index=True, width="stretch",
         column_config={
-            "order_number": "OF", "status": "Statut SAP", "qty_planned": "Prévu",
+            "order_number": "OF", "status": "Statut SAP", "status_text": "Statuts système", "qty_planned": "Prévu",
             "qty_confirmed": "Confirmé", "qty_scrap": "Rebut",
             "avancement": st.column_config.ProgressColumn("Avancement", min_value=0,
                                                           max_value=1, format="percent"),
@@ -157,6 +207,9 @@ def page_launch() -> None:
     st.caption("Un OF de quantité N devient N unités sérialisées (ex. 1000142-01). "
                "Les composants manquants seraient signalés ici (statut MSPT).")
     o = mes.orders
+    if o.empty:
+        st.info("Aucun OF synchronisé depuis SAP.")
+        return
     launchable = o[o.status.isin(["REL", "PCNF"])]
     launched = {u["order_number"] for u in mes.units}
     to_launch = launchable[~launchable.order_number.isin(launched)]
