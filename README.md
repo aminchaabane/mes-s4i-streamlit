@@ -7,6 +7,14 @@ l'intégration de SAP S/4HANA avec Ignition dans le contexte de l'industrie 4.0*
 SAP S/4HANA, la passerelle Ignition et les automates sont **simulés** : l'application tourne
 sans aucun système externe.
 
+## Langues
+L'application est **bilingue français / anglais**. Le sélecteur FR | EN se trouve sur l'écran
+de connexion et en haut de la barre latérale ; le choix est propre à chaque utilisateur et
+gardé dans l'adresse (`?lang=en`). Les textes passent par `i18n.py` : `_t()` pour l'interface,
+`tv()` pour les valeurs de données (statuts, postes, causes, défauts), qui restent stockées
+en français. Pour ajouter un texte, l'écrire en français dans `_t("…")` et ajouter sa
+traduction dans le dictionnaire `EN`.
+
 ## Écrans
 Le menu est groupé en quatre sections, avec une icône par écran. Chaque rôle n'y voit que ses
 écrans et arrive sur son écran d'accueil (opérateur → Poste de travail, planificateur → Ordres
@@ -115,3 +123,4 @@ Limites actuelles :
 - `pod.py` : poste de travail opérateur (POD).
 - `ui.py` : style, pastilles, tableaux, formats et notifications communs.
 - `ctx.py` : contexte partagé entre app.py et les écrans.
+- `i18n.py` : traductions français / anglais.

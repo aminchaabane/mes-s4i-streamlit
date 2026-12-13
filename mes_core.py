@@ -19,6 +19,8 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
+from i18n import _t, tv
+
 # ---------------------------------------------------------------------------
 # Données de base (cas Global Bike, division DL00 Dallas)
 # ---------------------------------------------------------------------------
@@ -194,7 +196,7 @@ class SapSimulator:
     # --- service OData Z_E1_034_PRODORD_SRV -------------------------------
     def _check(self) -> None:
         if not self.available:
-            raise SapUnavailable("SAP Gateway injoignable (délai dépassé)")
+            raise SapUnavailable(_t("SAP Gateway injoignable (délai dépassé)"))
 
     def get_orders(self) -> list[dict]:
         self._check()
@@ -216,17 +218,17 @@ class SapSimulator:
         """ConfirmationSet (POST) → BAPI_PRODORDCONF_CREATE_TT."""
         self._check()
         if key in self.received_keys:  # clé d'idempotence : pas de doublon
-            return "Déjà enregistrée (clé d'idempotence)"
+            return _t("Déjà enregistrée (clé d'idempotence)")
         of, op = payload["order_number"], payload["operation"]
         order = self.orders.get(of)
         if order is None:
-            raise SapRefusal(f"OF {of} inexistant")
+            raise SapRefusal(_t("OF {0} inexistant", (of)))
         if order["status"] in ("TECO", "CRTD"):
-            raise SapRefusal(f"OF {of} au statut {order['status']} : confirmation impossible")
+            raise SapRefusal(_t("OF {0} au statut {1} : confirmation impossible", (of), (order['status'])))
         if not op:  # confirmation d'OF (BAPI_PRODORDCONF_CREATE_HDR, équivalent CO15)
             total = order["qty_confirmed"] + payload["good"]
             if total > order["qty_planned"]:
-                raise SapRefusal(f"Quantité {total} > quantité prévue {order['qty_planned']}")
+                raise SapRefusal(_t("Quantité {0} > quantité prévue {1}", (total), (order['qty_planned'])))
             order["qty_confirmed"] = total
             order["status"] = "CNF" if payload.get("final") or total >= order["qty_planned"] else "PCNF"
             order["changed_at"] = now()
@@ -235,12 +237,12 @@ class SapSimulator:
             self.confirmations.append({"confirmation": conf_no, "key": key, **payload,
                                        "posted_at": now()})
             self.changed_at = now()
-            return f"Confirmation d'OF {conf_no} créée"
+            return _t("Confirmation d'OF {0} créée", (conf_no))
         good, scrap = self.op_confirmed[(of, op)]
         new_total = good + scrap + payload["good"] + payload["scrap"]
         if new_total > order["qty_planned"]:  # contrôle ajouté dans la méthode ABAP
             raise SapRefusal(
-                f"Quantité {new_total} > quantité prévue {order['qty_planned']} (op. {op})")
+                _t("Quantité {0} > quantité prévue {1} (op. {2})", (new_total), (order['qty_planned']), (op)))
         self.op_confirmed[(of, op)] = (good + payload["good"], scrap + payload["scrap"])
         self.received_keys.add(key)
         conf_no = f"{len(self.confirmations) + 1:08d}"
@@ -254,13 +256,13 @@ class SapSimulator:
         order["status"] = "CNF" if done else "PCNF"
         order["changed_at"] = now()
         self.changed_at = now()
-        return f"Confirmation {conf_no} créée"
+        return _t("Confirmation {0} créée", (conf_no))
 
     def post_goods_movement(self, key: str, payload: dict) -> str:
         """GoodsMovementSet (POST) → BAPI_GOODSMVT_CREATE (261 / 101)."""
         self._check()
         if key in self.received_keys:
-            return "Déjà enregistré (clé d'idempotence)"
+            return _t("Déjà enregistré (clé d'idempotence)")
         self.received_keys.add(key)
         doc = f"49{len(self.goods_movements) + 1:08d}"
         self.goods_movements.append({"document": doc, "key": key, **payload,
@@ -271,7 +273,7 @@ class SapSimulator:
                            if g["mvt"] == "101" and g["order_number"] == order["order_number"])
             if order["status"] == "CNF" and received >= order["qty_confirmed"]:
                 order["status"] = "CNF DLV"
-        return f"Document article {doc} créé"
+        return _t("Document article {0} créé", (doc))
 
 
 # ---------------------------------------------------------------------------
@@ -310,8 +312,7 @@ class Mes:
     def confirm_order(self, order_number: str, qty: int, final: bool) -> str:
         """Confirmation globale d'un OF non suivi unité par unité (CO15)."""
         if any(u["order_number"] == order_number for u in self.units):
-            return ("OF suivi unité par unité dans le MES : les confirmations partent "
-                    "déjà opération par opération.")
+            return (_t("OF suivi unité par unité dans le MES : les confirmations partent déjà opération par opération."))
         self._enqueue("CONF_ORDER", {"order_number": order_number, "operation": "",
                                      "good": int(qty), "scrap": 0, "final": final,
                                      "start": None, "end": now()})
@@ -401,7 +402,7 @@ class Mes:
         except SapUnavailable as exc:
             self.heartbeat = {"job": "sapSync", "last_run": started, "result": "ERREUR",
                               "detail": str(exc)}
-            return f"Synchronisation impossible : {exc}"
+            return _t("Synchronisation impossible : {0}", (exc))
         changes = 0
         if not self.orders.empty:
             old = self.orders.set_index("order_number")
@@ -524,9 +525,9 @@ class Mes:
                                         "batch": unit_id})
         self._meta = None
         if not send:
-            return "En file d'envoi"
+            return _t("En file d'envoi")
         if self.grace_s:
-            return f"Envoi à SAP dans {self.grace_s} s (annulable d'ici là)."
+            return _t("Envoi à SAP dans {0} s (annulable d'ici là).", (self.grace_s))
         return self.send_pending(limit=50)
 
     # --- file d'envoi « stocker puis transmettre » -----------------------------
@@ -561,11 +562,10 @@ class Mes:
             self._send(m)
         states = [m["etat"] for m in pending]
         if not states:
-            return "Aucun envoi"
+            return _t("Aucun envoi")
         if all(s == "OK" for s in states):
-            return f"{len(states)} message(s) transmis à SAP"
-        return (f"{states.count('OK')} transmis, {states.count('ERREUR')} en erreur "
-                f"(seront repris), {states.count('REFUS')} refusé(s)")
+            return _t("{0} message(s) transmis à SAP", (len(states)))
+        return (_t("{0} transmis, {1} en erreur (seront repris), {2} refusé(s)", (states.count('OK')), (states.count('ERREUR')), (states.count('REFUS'))))
 
     def retry_outbound(self, limit: int = 20) -> int:
         cutoff = now() - timedelta(seconds=self.grace_s)
@@ -608,7 +608,7 @@ class Mes:
         units = [u for u in self.units if u["order_number"] == order_number
                  and u["etat"] == "En cours"]
         if not units:
-            return "Aucune unité en cours pour cet OF."
+            return _t("Aucune unité en cours pour cet OF.")
         std = ROUTING.set_index("operation").duree_std_min
         total_min = sum(std) * len(units) * 1.2
         clock = now() - timedelta(minutes=total_min)
@@ -646,28 +646,27 @@ class Mes:
             else:
                 done += 1
         sent = self.send_pending(limit=10_000)
-        return f"{done} unité(s) terminée(s), {scrap} rebutée(s). {sent}"
+        return _t("{0} unité(s) terminée(s), {1} rebutée(s). {2}", (done), (scrap), (sent))
 
     # --- annulation de la dernière action (pendant le délai de grâce) ----------------
     def undo_start(self, unit_id: str, op: str) -> str:
         st = self.steps[(unit_id, op)]
         if st["status"] != "En cours":
-            return "Rien à annuler : l'opération n'est pas en cours."
+            return _t("Rien à annuler : l'opération n'est pas en cours.")
         st.update(status="A faire", debut=None, operateur=None, source=None)
-        return f"Démarrage de l'opération {op} annulé pour {unit_id}."
+        return _t("Démarrage de l'opération {0} annulé pour {1}.", (op), (unit_id))
 
     def undo_finish(self, unit_id: str, op: str) -> str:
         st = self.steps[(unit_id, op)]
         if st["status"] != "Termine" or op == QC_OPERATION:
-            return "Annulation impossible pour cette opération."
+            return _t("Annulation impossible pour cette opération.")
         msgs = [m for m in self.outbound if m.get("meta") == (unit_id, op)]
         if any(m["etat"] != "EN ATTENTE" for m in msgs):
-            return ("Déjà transmis à SAP : l'annulation doit se faire dans SAP "
-                    "(annulation de confirmation, CO13).")
+            return (_t("Déjà transmis à SAP : l'annulation doit se faire dans SAP (annulation de confirmation, CO13)."))
         nxt = ROUTING.operation.tolist()
         idx = nxt.index(op)
         if idx + 1 < len(nxt) and self.steps[(unit_id, nxt[idx + 1])]["status"] != "A faire":
-            return "L'opération suivante a déjà commencé : annulation impossible."
+            return _t("L'opération suivante a déjà commencé : annulation impossible.")
         self.outbound = [m for m in self.outbound if m.get("meta") != (unit_id, op)]
         if op == STAGING_OPERATION:
             self.genealogy = [g for g in self.genealogy if g["unit_id"] != unit_id]
@@ -675,35 +674,37 @@ class Mes:
         if unit["etat"] == "Terminé":
             unit["etat"] = "En cours"
         st.update(status="En cours", fin=None)
-        return f"Fin de l'opération {op} annulée pour {unit_id} : rien n'a été envoyé à SAP."
+        return _t("Fin de l'opération {0} annulée pour {1} : rien n'a été envoyé à SAP.", (op), (unit_id))
 
     # --- alertes -----------------------------------------------------------------
     def alerts(self) -> list[tuple[str, str]]:
         out = []
         hb = self.heartbeat
         if not hb or hb.get("result") != "OK":
-            out.append(("error", "Synchronisation SAP en échec : "
-                        + (hb.get("detail", "jamais exécutée") if hb else "jamais exécutée")))
+            out.append(("error", _t("Synchronisation SAP en échec : {0}",
+                                    hb.get("detail") if hb and hb.get("detail")
+                                    else _t("jamais exécutée"))))
         elif (now() - hb["last_run"]).total_seconds() > 300:
-            out.append(("warning", "Aucune synchronisation SAP depuis plus de 5 minutes."))
+            out.append(("warning", _t("Aucune synchronisation SAP depuis plus de 5 minutes.")))
         err = sum(m["etat"] == "ERREUR" for m in self.outbound)
         if err:
-            out.append(("warning", f"{err} message(s) en ERREUR dans la file d'envoi vers SAP."))
+            out.append(("warning", _t("{0} message(s) en ERREUR dans la file d'envoi vers SAP.", err)))
         ref = sum(m["etat"] == "REFUS" for m in self.outbound)
         if ref:
-            out.append(("warning", f"{ref} message(s) refusé(s) par SAP à analyser."))
+            out.append(("warning", _t("{0} message(s) refusé(s) par SAP à analyser.", ref)))
         andon = [c for c in self.andon_calls if c["statut"] == "Ouvert"]
         for c in andon:
-            out.append(("error", f"Andon au poste {WC_NAME.get(c['poste'], c['poste'])} : "
-                                 f"{c['motif']} ({c['operateur']}, {c['appel_le']:%H:%M})"))
+            out.append(("error", _t("Andon au poste {0} : {1} ({2}, {3:%H:%M})",
+                                    tv(WC_NAME.get(c["poste"], c["poste"])), tv(c["motif"]),
+                                    c["operateur"], c["appel_le"])))
         nc = sum(n["statut"] == "Ouverte" for n in self.nonconformities)
         if nc:
-            out.append(("info", f"{nc} non-conformité(s) ouverte(s) en attente de décision."))
+            out.append(("info", _t("{0} non-conformité(s) ouverte(s) en attente de décision.", nc)))
         if not self.orders.empty and "status_text" in self.orders:
             mspt = self.orders[self.orders.status_text.str.contains("MSPT", na=False)]
             if not mspt.empty:
-                out.append(("info", "Composants manquants (MSPT) dans SAP pour l'OF "
-                                    + ", ".join(mspt.order_number) + "."))
+                out.append(("info", _t("Composants manquants (MSPT) dans SAP pour l'OF {0}.",
+                                       ", ".join(mspt.order_number))))
         return out
 
     # --- indicateurs --------------------------------------------------------------

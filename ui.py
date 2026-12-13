@@ -7,6 +7,8 @@ from datetime import date, datetime
 import pandas as pd
 import streamlit as st
 
+from i18n import _t, lang, tv
+
 # ---------------------------------------------------------------------------
 # Palette (SAP Fiori Horizon)
 # ---------------------------------------------------------------------------
@@ -29,6 +31,10 @@ STATUS_COLORS = {
     # andon
     "Ouvert": RED, "Pris en charge": ORANGE,
 }
+
+# Les pastilles gardent leur couleur une fois traduites
+from i18n import VALUES_EN as _V  # noqa: E402
+STATUS_COLORS.update({_V[k]: v for k, v in list(STATUS_COLORS.items()) if k in _V})
 
 # Libellés des états stockés sans accent dans la base (comme dans le rapport)
 STEP_LABELS = {"A faire": "À faire", "En cours": "En cours", "Termine": "Terminé",
@@ -113,7 +119,7 @@ def inject_css(kiosk: bool = False) -> None:
 # ---------------------------------------------------------------------------
 def chip(text: str, color: str | None = None) -> str:
     color = color or STATUS_COLORS.get(text, GREY)
-    return f"<span class='chip' style='background:{color}'>{text}</span>"
+    return f"<span class='chip' style='background:{color}'>{tv(text)}</span>"
 
 
 def page_header(title: str, subtitle: str = "") -> None:
@@ -128,7 +134,8 @@ def kv(col, label: str, value) -> None:
 
 
 def pct(x: float) -> str:
-    return f"{x * 100:.1f} %".replace(".", ",")
+    txt = f"{x * 100:.1f} %"
+    return txt.replace(".", ",") if lang() == "fr" else txt.replace(" %", "%")
 
 
 def fmt_dt(v):
@@ -154,24 +161,28 @@ def prepare(df: pd.DataFrame, status_cols=(), drop=()) -> pd.DataFrame:
             d[c] = d[c].map(lambda x: STEP_LABELS.get(x, x))
         if d[c].dtype == object or "datetime" in str(d[c].dtype):
             d[c] = d[c].map(fmt_dt)
+    english = lang() == "en"
+    for c in d.columns:
+        if english and d[c].dtype == object:
+            d[c] = d[c].map(tv)
     for c in status_cols:
         if c in d.columns:
             d[c] = d[c].map(lambda x: f"● {x}" if pd.notna(x) and x != "" else x)
-    return d.rename(columns=LABELS)
+    return d.rename(columns=lambda c: tv(LABELS.get(c, c)))
 
 
 def table(df: pd.DataFrame, status_cols=(), drop=(), key: str | None = None,
           select: bool = False, height: int | str = "auto", column_config=None):
     """Tableau homogène. Avec select=True, renvoie l'index de la ligne choisie (ou None)."""
     if df is None or df.empty:
-        st.caption("Aucune donnée.")
+        st.caption(_t("Aucune donnée."))
         return None
     d = prepare(df, status_cols, drop)
-    shown = [LABELS.get(c, c) for c in status_cols]
+    shown = [tv(LABELS.get(c, c)) for c in status_cols]
     styler = d.style.map(_status_style, subset=[c for c in shown if c in d.columns]) \
         if shown else d
     kw = dict(hide_index=True, width="stretch", height=height,
-              column_config=column_config or {})
+              column_config={tv(k): v for k, v in (column_config or {}).items()})
     if select:
         ev = st.dataframe(styler, key=key, on_select="rerun", selection_mode="single-row", **kw)
         rows = ev.selection.rows if ev and ev.selection else []

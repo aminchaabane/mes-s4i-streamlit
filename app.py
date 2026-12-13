@@ -16,12 +16,15 @@ import mes_core as core
 import pod
 import ui
 import views
+import i18n
 from ctx import C
+from i18n import _t, dialog, tv
 from sap_odata import SapODataClient
 from store import Store
 
 st.set_page_config(page_title="MES-S4I", page_icon="🏭", layout="wide")
 ui.inject_css()
+i18n.init_lang()
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +83,7 @@ def shared(version: str) -> dict:
     store = Store()
     state = store.load()
     if not state or state.get("mode") != MODE or state.get("code") != version:
-        with st.spinner("Initialisation du MES…"):
+        with st.spinner(_t("Initialisation du MES…")):
             state = fresh_state()
         state["code"] = version
         store.save(state)
@@ -132,25 +135,24 @@ C.store_path = SHARED["store"].path
 def login_screen() -> None:
     _, mid, _ = st.columns([1, 1.2, 1])
     with mid:
-        st.markdown("<div class='shellbar'><b>MES-S4I</b><span>SAP S/4HANA · Ignition</span>"
-                    "</div>", unsafe_allow_html=True)
+        i18n.language_picker("lang_login")
+        st.markdown(_t("<div class='shellbar'><b>MES-S4I</b><span>SAP S/4HANA · Ignition</span></div>"), unsafe_allow_html=True)
         with st.form("login"):
-            st.subheader("Connexion")
-            login = st.text_input("Identifiant")
-            pwd = st.text_input("Mot de passe", type="password")
-            if st.form_submit_button("Se connecter", type="primary", width="stretch"):
+            st.subheader(_t("Connexion"))
+            login = st.text_input(_t("Identifiant"))
+            pwd = st.text_input(_t("Mot de passe"), type="password")
+            if st.form_submit_button(_t("Se connecter"), type="primary", width="stretch"):
                 user = auth.check(USERS, login, pwd)
                 if user:
                     st.session_state.user = user
-                    mes.log(user["login"], "Connexion")
-                    ui.notify(f"Bienvenue, {user['name']}.")
+                    mes.log(user["login"], _t("Connexion"))
+                    ui.notify(_t("Bienvenue, {0}.", (user['name'])))
                     rerun()
-                st.error("Identifiant ou mot de passe incorrect.")
+                st.error(_t("Identifiant ou mot de passe incorrect."))
         if DEMO_ACCOUNTS:
-            st.caption("Comptes de démonstration : le mot de passe est le même mot que "
-                       "l'identifiant (ex. planif / planif).")
+            st.caption(_t("Comptes de démonstration : le mot de passe est le même mot que l'identifiant (ex. planif / planif)."))
             st.dataframe(pd.DataFrame([{"identifiant": k, "mot de passe": k,
-                                        "rôle": auth.ROLES[v["role"]],
+                                        "rôle": tv(auth.ROLES[v["role"]]),
                                         "nom": v["name"]} for k, v in USERS.items()]),
                          hide_index=True, width="stretch")
 
@@ -198,26 +200,25 @@ if HOME not in ALLOWED:
 
 nav = {}
 for section, items in SECTIONS.items():
-    pages = [st.Page(fn, title=t, icon=icon, url_path=url, default=(t == HOME))
+    pages = [st.Page(fn, title=_t(t), icon=icon, url_path=url, default=(t == HOME))
              for fn, t, icon, url in items if t in ALLOWED]
     if pages:
-        nav[section] = pages
+        nav[_t(section)] = pages
 pg = st.navigation(nav)
 
 
 # ---------------------------------------------------------------------------
 # Barre latérale : utilisateur, SAP, synchronisation
 # ---------------------------------------------------------------------------
-@st.dialog("Clôture technique (TECO)")
+@dialog("Clôture technique (TECO)")
 def teco_dialog(order: str) -> None:
-    st.write(f"Clôturer techniquement l'OF **{order}** dans SAP ? "
-             "Plus aucune déclaration ne sera acceptée.")
+    st.write(_t("Clôturer techniquement l'OF **{0}** dans SAP ? Plus aucune déclaration ne sera acceptée.", (order)))
     c1, c2 = st.columns(2)
-    if c1.button("Confirmer", type="primary", width="stretch"):
+    if c1.button(_t("Confirmer"), type="primary", width="stretch"):
         sap.teco(order)
-        ui.notify(f"OF {order} clôturé techniquement dans SAP.", "info")
+        ui.notify(_t("OF {0} clôturé techniquement dans SAP.", (order)), "info")
         rerun()
-    if c2.button("Annuler", width="stretch"):
+    if c2.button(_t("Annuler"), width="stretch"):
         st.rerun()
 
 
@@ -225,7 +226,9 @@ def teco_dialog(order: str) -> None:
 def sync_status() -> None:
     """Envoi différé (délai d'annulation) et minuterie de synchronisation (120 s)."""
     changed = False
-    if mes.send_pending(limit=200, min_age_s=mes.grace_s) != "Aucun envoi":
+    before_ok = sum(m["etat"] != "EN ATTENTE" for m in mes.outbound)
+    mes.send_pending(limit=200, min_age_s=mes.grace_s)
+    if sum(m["etat"] != "EN ATTENTE" for m in mes.outbound) != before_ok:
         changed = True
     hb = mes.heartbeat
     if REAL_MODE and (not hb or (datetime.now() - hb["last_run"]).total_seconds() >= 120):
@@ -239,59 +242,56 @@ def sync_status() -> None:
     if hb:
         age = (datetime.now() - hb["last_run"]).total_seconds()
         icon = "🟢" if hb["result"] == "OK" and age < 240 else "🔴"
-        st.caption(f"{icon} Synchro {hb['last_run']:%H:%M:%S} ({hb['result']})")
-    st.caption(f"📤 {pending} message(s) en file vers SAP")
+        st.caption(_t("{0} Synchro {1:%H:%M:%S} ({2})", (icon), (hb['last_run']), (hb['result'])))
+    st.caption(_t("📤 {0} message(s) en file vers SAP", (pending)))
 
 
 with st.sidebar:
-    st.markdown(f"**👤 {USER['name']}**  \n{auth.ROLES[ROLE]}"
-                + (f" · badge {USER['badge']}" if USER.get("badge") else ""))
-    if st.button("Se déconnecter", icon=":material/logout:", width="stretch"):
-        mes.log(USER["login"], "Déconnexion")
+    i18n.language_picker("lang_side")
+    st.markdown(f"**👤 {USER['name']}**  \n{tv(auth.ROLES[ROLE])}"
+                + (_t(" · badge {0}", (USER['badge'])) if USER.get("badge") else ""))
+    if st.button(_t("Se déconnecter"), icon=":material/logout:", width="stretch"):
+        mes.log(USER["login"], _t("Déconnexion"))
         del st.session_state["user"]
         rerun()
 
     st.divider()
     if REAL_MODE:
-        st.markdown("**SAP S/4HANA**")
-        st.caption(f"Mandant {SAP_CFG.get('client', '110')} · {SAP_CFG.get('plant', '')}")
-        sap.available = st.toggle("Connexion SAP active", value=sap.available,
-                                  help="Désactivez pour tester la reprise : les déclarations "
-                                       "restent dans la file d'envoi.")
-        if st.button("Tester la connexion", icon=":material/lan:", width="stretch"):
-            with st.spinner("Appel du service OData…"):
+        st.markdown(_t("**SAP S/4HANA**"))
+        st.caption(_t("Mandant {0} · {1}", (SAP_CFG.get('client', '110')), (SAP_CFG.get('plant', ''))))
+        sap.available = st.toggle(_t("Connexion SAP active"), value=sap.available,
+                                  help=_t("Désactivez pour tester la reprise : les déclarations restent dans la file d'envoi."))
+        if st.button(_t("Tester la connexion"), icon=":material/lan:", width="stretch"):
+            with st.spinner(_t("Appel du service OData…")):
                 ui.notify(sap.ping(), "info")
             rerun()
     else:
-        st.markdown("**Simulateur SAP S/4HANA**")
-        sap.available = st.toggle("SAP Gateway disponible", value=sap.available,
-                                  help="Désactivez pour simuler une panne : les déclarations "
-                                       "restent dans la file d'envoi et sont reprises plus tard.")
+        st.markdown(_t("**Simulateur SAP S/4HANA**"))
+        sap.available = st.toggle(_t("SAP Gateway disponible"), value=sap.available,
+                                  help=_t("Désactivez pour simuler une panne : les déclarations restent dans la file d'envoi et sont reprises plus tard."))
     sync_status()
-    if st.button("Synchroniser maintenant", icon=":material/sync:", width="stretch",
-                 help="Équivaut à un passage de la minuterie de la passerelle (120 s) : "
-                      "reprise des envois, puis lecture des OF par OData."):
-        with st.spinner("Synchronisation avec SAP…"):
+    if st.button(_t("Synchroniser maintenant"), icon=":material/sync:", width="stretch",
+                 help=_t("Équivaut à un passage de la minuterie de la passerelle (120 s) : reprise des envois, puis lecture des OF par OData.")):
+        with st.spinner(_t("Synchronisation avec SAP…")):
             ui.notify(mes.sync(), "info")
         rerun()
 
     if not REAL_MODE and ROLE in ("admin", "planificateur"):
-        with st.expander("CO01 : créer un OF dans SAP"):
-            mat = st.selectbox("Article", list(core.MATERIALS),
-                               format_func=lambda m: f"{m} – {core.MATERIALS[m]}")
-            qty = st.number_input("Quantité (EA)", 1, 10, 3)
-            rel = st.checkbox("Libérer immédiatement (REL)", value=True)
-            if st.button("Créer l'OF", width="stretch"):
+        with st.expander(_t("CO01 : créer un OF dans SAP")):
+            mat = st.selectbox(_t("Article"), list(core.MATERIALS),
+                               format_func=lambda m: f"{m} – {tv(core.MATERIALS[m])}")
+            qty = st.number_input(_t("Quantité (EA)"), 1, 10, 3)
+            rel = st.checkbox(_t("Libérer immédiatement (REL)"), value=True)
+            if st.button(_t("Créer l'OF"), width="stretch"):
                 n = sap.create_order(mat, qty, release=rel)
-                ui.notify(f"OF {n} créé dans SAP. Il apparaîtra dans le MES à la prochaine "
-                          "synchronisation.", "info")
+                ui.notify(_t("OF {0} créé dans SAP. Il apparaîtra dans le MES à la prochaine synchronisation.", (n)), "info")
                 rerun()
-        with st.expander("CO02 : libérer / clôturer (TECO)"):
+        with st.expander(_t("CO02 : libérer / clôturer (TECO)")):
             sel = st.selectbox("OF", list(sap.orders), key="sap_of")
             c1, c2 = st.columns(2)
-            if c1.button("Libérer", width="stretch"):
+            if c1.button(_t("Libérer"), width="stretch"):
                 sap.release(sel)
-                ui.notify(f"OF {sel} libéré dans SAP.", "info")
+                ui.notify(_t("OF {0} libéré dans SAP.", (sel)), "info")
                 rerun()
             if c2.button("TECO", width="stretch"):
                 teco_dialog(sel)
@@ -300,15 +300,14 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 # Barre d'en-tête : environnement et centre d'alertes
 # ---------------------------------------------------------------------------
-env = (ui.chip(f"SAP RÉEL · {SAP_CFG.get('client', '')}", "#107e3e") if REAL_MODE
-       else ui.chip("DÉMO · SAP simulé", "#6a6d70"))
+env = (ui.chip(_t("SAP RÉEL · {0}", (SAP_CFG.get('client', ''))), "#107e3e") if REAL_MODE
+       else ui.chip(_t("DÉMO · SAP simulé"), "#6a6d70"))
 bar_l, bar_r = st.columns([5, 1], vertical_alignment="center")
-bar_l.markdown(f"<div class='shellbar'><b>MES-S4I</b><span>{env} {pg.title} · "
-               f"{datetime.now():%Y-%m-%d %H:%M}</span></div>", unsafe_allow_html=True)
+bar_l.markdown(_t("<div class='shellbar'><b>MES-S4I</b><span>{0} {1} · {2:%Y-%m-%d %H:%M}</span></div>", (env), (pg.title), (datetime.now())), unsafe_allow_html=True)
 ALERTS = mes.alerts()
 with bar_r.popover(f"🔔 {len(ALERTS)}", width="stretch"):
     if not ALERTS:
-        st.caption("Aucune alerte.")
+        st.caption(_t("Aucune alerte."))
     for kind, msg in ALERTS:
         getattr(st, kind)(msg)
 

@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from i18n import _t
 from mes_core import SapRefusal, SapUnavailable, now
 
 # Ordre de priorité pour résumer le statut système SAP (Sttxt)
@@ -99,7 +100,7 @@ class SapODataClient:
 
     def _check(self) -> None:
         if not self.available:
-            raise SapUnavailable("Connexion à SAP coupée depuis l'écran")
+            raise SapUnavailable(_t("Connexion à SAP coupée depuis l'écran"))
 
     def _get(self, entity_set: str, extra: dict | None = None) -> list[dict]:
         self._check()
@@ -107,9 +108,9 @@ class SapODataClient:
             r = self._session().get(f"{self.base_url}/{entity_set}",
                                     params=self._params(extra), timeout=self.timeout)
         except requests.RequestException as exc:
-            raise SapUnavailable(f"SAP injoignable : {exc.__class__.__name__}") from exc
+            raise SapUnavailable(_t("SAP injoignable : {0}", (exc.__class__.__name__))) from exc
         if r.status_code != 200:
-            raise SapUnavailable(f"{entity_set} : HTTP {r.status_code} {_error_text(r)}")
+            raise SapUnavailable(_t("{0} : HTTP {1} {2}", (entity_set), (r.status_code), (_error_text(r))))
         return r.json()["d"]["results"]
 
     def ping(self) -> str:
@@ -119,12 +120,12 @@ class SapODataClient:
                                     params={"sap-client": self.sap_client},
                                     timeout=self.timeout)
         except requests.RequestException as exc:
-            return f"Échec : {exc.__class__.__name__} ({exc})"
+            return _t("Échec : {0} ({1})", (exc.__class__.__name__), (exc))
         if r.status_code == 200:
-            return "Connexion réussie : métadonnées du service lues."
+            return _t("Connexion réussie : métadonnées du service lues.")
         if r.status_code == 401:
-            return "HTTP 401 : identifiants refusés."
-        return f"HTTP {r.status_code} : {_error_text(r)}"
+            return _t("HTTP 401 : identifiants refusés.")
+        return _t("HTTP {0} : {1}", (r.status_code), (_error_text(r)))
 
     # --- lecture (sapSync) ---------------------------------------------------
     def get_orders(self) -> list[dict]:
@@ -197,18 +198,18 @@ class SapODataClient:
                             headers={"X-CSRF-Token": "Fetch"}, timeout=self.timeout)
             token = r.headers.get("x-csrf-token")
             if not token:
-                raise SapUnavailable(f"Jeton CSRF non reçu (HTTP {r.status_code})")
+                raise SapUnavailable(_t("Jeton CSRF non reçu (HTTP {0})", (r.status_code)))
             r = session.post(f"{self.base_url}/ConfirmationSet",
                              params={"sap-client": self.sap_client}, json=body,
                              headers={"X-CSRF-Token": token,
                                       "Content-Type": "application/json"},
                              timeout=self.timeout)
         except requests.RequestException as exc:
-            raise SapUnavailable(f"SAP injoignable : {exc.__class__.__name__}") from exc
+            raise SapUnavailable(_t("SAP injoignable : {0}", (exc.__class__.__name__))) from exc
         if r.status_code == 400:
             raise SapRefusal(_error_text(r))
         if r.status_code not in (200, 201):
-            raise SapUnavailable(f"HTTP {r.status_code} : {_error_text(r)}")
+            raise SapUnavailable(_t("HTTP {0} : {1}", (r.status_code), (_error_text(r))))
         try:
             message = r.json()["d"].get("Message") or "Confirmation enregistrée"
         except ValueError:
@@ -219,18 +220,17 @@ class SapODataClient:
 
     def post_goods_movement(self, key: str, payload: dict) -> str:
         # Le service du rapport n'expose pas encore BAPI_GOODSMVT_CREATE.
-        raise SapRefusal("Mouvements de stock non exposés par Z_E1_034_PRODORD_SRV "
-                         "(entité GoodsMovementSet à ajouter dans SEGW)")
+        raise SapRefusal(_t("Mouvements de stock non exposés par Z_E1_034_PRODORD_SRV (entité GoodsMovementSet à ajouter dans SEGW)"))
 
     # --- transactions SAP : à faire dans SAP GUI en mode réel -----------------
     def create_order(self, *args, **kwargs):
-        raise NotImplementedError("Créez l'OF dans SAP (CO01).")
+        raise NotImplementedError(_t("Créez l'OF dans SAP (CO01)."))
 
     def release(self, *args, **kwargs):
-        raise NotImplementedError("Libérez l'OF dans SAP (CO02).")
+        raise NotImplementedError(_t("Libérez l'OF dans SAP (CO02)."))
 
     def teco(self, *args, **kwargs):
-        raise NotImplementedError("Faites le TECO dans SAP (CO02).")
+        raise NotImplementedError(_t("Faites le TECO dans SAP (CO02)."))
 
 
 def _error_text(r: requests.Response) -> str:
