@@ -78,6 +78,12 @@ class SapODataClient:
     def __post_init__(self) -> None:
         self.base_url = self.base_url.rstrip("/")
 
+    def __getstate__(self) -> dict:
+        # Le mot de passe n'est jamais écrit sur disque avec l'état du MES
+        state = dict(self.__dict__)
+        state["password"] = ""
+        return state
+
     # --- HTTP ---------------------------------------------------------------
     def _session(self) -> requests.Session:
         s = requests.Session()

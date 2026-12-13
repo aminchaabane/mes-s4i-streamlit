@@ -11,10 +11,44 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import auth
 import mes_core as core
 from sap_odata import SapODataClient
+from store import Store
 
-st.set_page_config(page_title="MES-S4I · prototype", page_icon="🏭", layout="wide")
+st.set_page_config(page_title="MES-S4I", page_icon="🏭", layout="wide")
+
+# Style inspiré de SAP Fiori (Horizon) : bleu SAP, barre latérale marine, cartes blanches
+st.markdown("""
+<style>
+html, body, [class*="css"] { font-family: "72", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
+[data-testid="stAppViewContainer"] { background: #f5f6f7; }
+[data-testid="stHeader"] { background: #f5f6f7; }
+[data-testid="stSidebar"] { background: #1d2d3e; }
+[data-testid="stSidebar"] * { color: #eaecee !important; }
+[data-testid="stSidebar"] [data-baseweb="select"] *, [data-testid="stSidebar"] input { color: #1d2d3e !important; }
+[data-testid="stSidebar"] .stButton button { background: #2c4157; border: 1px solid #47617a; }
+[data-testid="stSidebar"] .stButton button:hover { background: #0a6ed1; border-color: #0a6ed1; }
+h1, h2, h3 { color: #1d2d3e; font-weight: 600; }
+[data-testid="stMetric"] { background: #fff; border-radius: 12px; padding: 12px 16px;
+  box-shadow: 0 0 2px rgba(34,53,72,.2), 0 2px 4px rgba(34,53,72,.15); }
+[data-testid="stMetricValue"] { color: #0a6ed1; }
+[data-testid="stVerticalBlockBorderWrapper"] { background: #fff; border-radius: 12px; }
+.chip { display:inline-block; padding:2px 10px; border-radius:12px; font-size:0.8rem;
+  font-weight:600; color:#fff; margin-right:4px; }
+.shellbar { background:#fff; border-radius:12px; padding:10px 16px; margin-bottom:12px;
+  box-shadow: 0 0 2px rgba(34,53,72,.2), 0 2px 4px rgba(34,53,72,.15);
+  display:flex; justify-content:space-between; align-items:center; }
+.shellbar b { color:#0a6ed1; font-size:1.1rem; }
+</style>
+""", unsafe_allow_html=True)
+
+PRIO_COLORS = {"Urgente": "#bb0000", "Haute": "#e9730c", "Normale": "#0a6ed1",
+               "Basse": "#6a6d70"}
+
+
+def chip(text: str, color: str) -> str:
+    return f"<span class='chip' style='background:{color}'>{text}</span>"
 
 
 # ---------------------------------------------------------------------------
@@ -46,17 +80,54 @@ def build_real() -> core.Mes:
     return mes
 
 
-def init_state(reset: bool = False) -> None:
-    if reset or "mes" not in st.session_state:
-        st.session_state.mes = build_real() if REAL_MODE else core.build_demo()
-        st.session_state.history, st.session_state.downtimes = core.simulate_history()
-        st.session_state.qc_history = core.simulate_inspections()
-        st.session_state.flash = None
+MODE = "reel" if REAL_MODE else "simulation"
 
 
-init_state()
-mes: core.Mes = st.session_state.mes
+def fresh_state() -> dict:
+    history, downtimes = core.simulate_history()
+    mes = build_real() if REAL_MODE else core.build_demo()
+    if REAL_MODE:
+        core.seed_machine_events(mes)
+    return {"mode": MODE, "mes": mes, "history": history, "downtimes": downtimes,
+            "qc_history": core.simulate_inspections()}
+
+
+@st.cache_resource
+def shared() -> dict:
+    """État unique partagé par toutes les sessions, rechargé depuis le disque."""
+    store = Store()
+    state = store.load()
+    if not state or state.get("mode") != MODE:
+        state = fresh_state()
+        store.save(state)
+    return {"store": store, "state": state}
+
+
+SHARED = shared()
+STATE = SHARED["state"]
+
+
+def reset_state() -> None:
+    STATE.clear()
+    STATE.update(fresh_state())
+    save_state()
+
+
+def save_state() -> None:
+    SHARED["store"].save(STATE)
+
+
+def rerun() -> None:
+    """Sauvegarde l'état partagé puis relance le script."""
+    save_state()
+    st.rerun()
+
+
+mes: core.Mes = STATE["mes"]
 sap: core.SapSimulator = mes.sap
+if REAL_MODE:
+    sap.password = SAP_CFG["password"]  # jamais stocké sur disque
+st.session_state.setdefault("flash", None)
 
 
 def flash(msg: str, kind: str = "success") -> None:
@@ -65,6 +136,47 @@ def flash(msg: str, kind: str = "success") -> None:
 
 def fmt_pct(x: float) -> str:
     return f"{x * 100:.1f} %"
+
+
+# ---------------------------------------------------------------------------
+# Connexion
+# ---------------------------------------------------------------------------
+try:
+    _secret_users = {k: dict(v) for k, v in st.secrets.get("users", {}).items()}
+except Exception:
+    _secret_users = {}
+USERS, DEMO_ACCOUNTS = auth.load_users(_secret_users)
+
+
+def login_screen() -> None:
+    _, mid, _ = st.columns([1, 1.2, 1])
+    with mid:
+        st.markdown("<div class='shellbar'><b>MES-S4I</b><span>SAP S/4HANA · Ignition</span></div>",
+                    unsafe_allow_html=True)
+        with st.form("login"):
+            st.subheader("Connexion")
+            login = st.text_input("Identifiant")
+            pwd = st.text_input("Mot de passe", type="password")
+            if st.form_submit_button("Se connecter", type="primary", width="stretch"):
+                user = auth.check(USERS, login, pwd)
+                if user:
+                    st.session_state.user = user
+                    mes.log(user["login"], "Connexion")
+                    save_state()
+                    rerun()
+                st.error("Identifiant ou mot de passe incorrect.")
+        if DEMO_ACCOUNTS:
+            st.caption("Comptes de démonstration (mot de passe = identifiant) :")
+            st.dataframe(pd.DataFrame([{"identifiant": k, "rôle": auth.ROLES[v["role"]],
+                                        "nom": v["name"]} for k, v in USERS.items()]),
+                         hide_index=True, width="stretch")
+
+
+if "user" not in st.session_state:
+    login_screen()
+    st.stop()
+USER = st.session_state.user
+ROLE = USER["role"]
 
 
 # ---------------------------------------------------------------------------
@@ -81,12 +193,17 @@ PAGES = [
     "Rapports et exports",
     "Supervision de l'intégration",
     "À propos",
+    "Administration",
 ]
 
 with st.sidebar:
     st.title("🏭 MES-S4I")
-    st.caption("Prototype MES intégré SAP S/4HANA – Ignition · cas Global Bike, division DL00")
-    page = st.radio("Écran", PAGES, label_visibility="collapsed")
+    st.caption(f"👤 {USER['name']} · {auth.ROLES[ROLE]}")
+    if st.button("Se déconnecter", width="stretch"):
+        mes.log(USER["login"], "Déconnexion")
+        del st.session_state["user"]
+        rerun()
+    page = st.radio("Écran", auth.allowed_pages(ROLE, PAGES), label_visibility="collapsed")
 
     st.divider()
     if REAL_MODE:
@@ -97,7 +214,7 @@ with st.sidebar:
                                        "restent dans la file d'envoi.")
         if st.button("Tester la connexion", width="stretch"):
             flash(sap.ping(), "info")
-            st.rerun()
+            rerun()
     else:
         st.subheader("Simulateur SAP S/4HANA")
         sap.available = st.toggle("SAP Gateway disponible", value=sap.available,
@@ -113,6 +230,7 @@ with st.sidebar:
             mes.sync()
             hb = mes.heartbeat
             if len(mes.updates_log) != before:
+                save_state()
                 st.rerun(scope="app")
         if hb:
             age = (datetime.now() - hb["last_run"]).total_seconds()
@@ -125,9 +243,9 @@ with st.sidebar:
                  help="Équivaut à un passage de la minuterie de la passerelle (120 s) : "
                       "reprise des envois en erreur, puis lecture des OF par OData."):
         flash(mes.sync(), "info")
-        st.rerun()
+        rerun()
 
-    if not REAL_MODE:
+    if not REAL_MODE and ROLE in ("admin", "planificateur"):
         with st.expander("CO01 : créer un OF dans SAP"):
             mat = st.selectbox("Article", list(core.MATERIALS),
                                format_func=lambda m: f"{m} – {core.MATERIALS[m]}")
@@ -137,7 +255,7 @@ with st.sidebar:
                 n = sap.create_order(mat, qty, release=rel)
                 flash(f"OF {n} créé dans SAP. Il apparaîtra dans le MES à la prochaine "
                       "synchronisation.", "info")
-                st.rerun()
+                rerun()
         with st.expander("CO02 : libérer / clôturer (TECO)"):
             nums = list(sap.orders)
             sel = st.selectbox("OF", nums, key="sap_of")
@@ -145,21 +263,19 @@ with st.sidebar:
             if c1.button("Libérer", width="stretch"):
                 sap.release(sel)
                 flash(f"OF {sel} libéré dans SAP.", "info")
-                st.rerun()
+                rerun()
             if c2.button("TECO", width="stretch"):
                 sap.teco(sel)
                 flash(f"OF {sel} clôturé techniquement dans SAP.", "info")
-                st.rerun()
-    st.divider()
-    if st.button("Réinitialiser la démonstration", width="stretch"):
-        init_state(reset=True)
-        st.rerun()
+                rerun()
 
 if st.session_state.flash:
     kind, msg = st.session_state.flash
     getattr(st, kind)(msg)
     st.session_state.flash = None
 
+st.markdown(f"<div class='shellbar'><b>MES-S4I</b><span>{USER['name']} · {'SAP réel · ' + SAP_CFG.get('client', '') if REAL_MODE else 'Mode simulation'} · {datetime.now():%Y-%m-%d %H:%M}</span></div>",
+            unsafe_allow_html=True)
 ALERTS = mes.alerts()
 if ALERTS:
     with st.expander(f"🔔 {len(ALERTS)} alerte(s)", expanded=any(k == "error" for k, _ in ALERTS)):
@@ -186,6 +302,9 @@ def page_dashboard() -> None:
     o["avancement"] = (o.qty_confirmed + o.qty_scrap) / o.qty_planned
     o["écart atelier/SAP"] = [int(ecart.get(n, 0)) for n in o.order_number]
     o["article"] = o.material.map(lambda m: f"{m} – {core.MATERIALS.get(m, '')}")
+    o["priorité"] = o.order_number.map(mes.priority)
+    o["_rang"] = o["priorité"].map(core.PRIORITIES.index)
+    o = o.sort_values(["_rang", "start_date", "order_number"]).drop(columns="_rang")
 
     c = st.columns(4)
     c[0].metric("OF dans le MES", len(o))
@@ -194,17 +313,34 @@ def page_dashboard() -> None:
     pending = sum(m["etat"] in ("EN ATTENTE", "ERREUR") for m in mes.outbound)
     c[3].metric("Envois en attente vers SAP", pending)
 
-    st.dataframe(
-        o[["order_number", "article", "status"] + (["status_text"] if "status_text" in o else []) + [ "qty_planned", "qty_confirmed", "qty_scrap",
-           "unités lancées", "avancement", "écart atelier/SAP", "start_date", "end_date"]],
-        hide_index=True, width="stretch",
+    cols = (["order_number", "priorité", "article", "status"]
+            + (["status_text"] if "status_text" in o else [])
+            + ["qty_planned", "qty_confirmed", "qty_scrap", "unités lancées", "avancement",
+               "écart atelier/SAP", "start_date", "end_date"])
+    can_edit = ROLE in ("admin", "planificateur", "superviseur")
+    if can_edit:
+        st.caption("La priorité appartient au MES (elle n'est pas renvoyée à SAP) : "
+                   "modifiez-la directement dans le tableau.")
+    edited = st.data_editor(
+        o[cols], hide_index=True, width="stretch", key="of_editor",
+        disabled=[c for c in cols if c != "priorité"] if can_edit else True,
         column_config={
+            "priorité": st.column_config.SelectboxColumn("Priorité", options=core.PRIORITIES,
+                                                         required=True),
             "order_number": "OF", "status": "Statut SAP", "status_text": "Statuts système", "qty_planned": "Prévu",
             "qty_confirmed": "Confirmé", "qty_scrap": "Rebut",
             "avancement": st.column_config.ProgressColumn("Avancement", min_value=0,
                                                           max_value=1, format="percent"),
             "start_date": "Début prévu", "end_date": "Fin prévue",
         })
+    if can_edit:
+        changed = [(n, p) for n, p in zip(edited.order_number, edited["priorité"])
+                   if p != mes.priority(n)]
+        for n, p in changed:
+            mes.set_priority(n, p)
+            mes.log(USER["login"], f"Priorité de l'OF {n} : {p}")
+        if changed:
+            rerun()
     if mes.updates_log:
         with st.expander(f"Journal des changements détectés ({len(mes.updates_log)})"):
             st.dataframe(pd.DataFrame(mes.updates_log[::-1]), hide_index=True,
@@ -221,7 +357,9 @@ def page_launch() -> None:
         return
     launchable = o[o.status.isin(["REL", "PCNF"])]
     launched = {u["order_number"] for u in mes.units}
-    to_launch = launchable[~launchable.order_number.isin(launched)]
+    to_launch = launchable[~launchable.order_number.isin(launched)].copy()
+    to_launch["_rang"] = to_launch.order_number.map(lambda n: core.PRIORITIES.index(mes.priority(n)))
+    to_launch = to_launch.sort_values(["_rang", "start_date"])
     left, right = st.columns([1, 2])
     with left:
         st.subheader("OF libérés à lancer")
@@ -230,11 +368,14 @@ def page_launch() -> None:
                     "simulateur SAP puis synchronisez.")
         for _, r in to_launch.iterrows():
             with st.container(border=True):
-                st.markdown(f"**OF {r.order_number}** · {r.material} · {r.qty_planned} EA")
+                p = mes.priority(r.order_number)
+                st.markdown(f"{chip(p, PRIO_COLORS[p])} **OF {r.order_number}** · {r.material} "
+                            f"· {r.qty_planned} EA · début {r.start_date}", unsafe_allow_html=True)
                 if st.button("Lancer sur la ligne", key=f"launch_{r.order_number}"):
                     n = mes.launch(r.order_number)
+                    mes.log(USER["login"], f"Lancement de l'OF {r.order_number}")
                     flash(f"OF {r.order_number} lancé : {n} unité(s) créée(s).")
-                    st.rerun()
+                    rerun()
         not_rel = o[o.status == "CRTD"]
         if not not_rel.empty:
             st.caption("Non libérés dans SAP (CRTD) : " + ", ".join(not_rel.order_number))
@@ -249,7 +390,7 @@ def page_launch() -> None:
             if st.button("▶▶ Produire toutes les unités restantes", type="primary"):
                 flash(mes.simulate_run(sim_of, nc_rate=nc_rate) + " Synchronisez pour "
                       "voir les quantités SAP à jour.", "info")
-                st.rerun()
+                rerun()
         else:
             st.caption("Lancez un OF pour pouvoir simuler sa production.")
     with right:
@@ -264,10 +405,17 @@ def page_launch() -> None:
 def page_workstation() -> None:
     st.header("Poste de travail")
     c1, c2 = st.columns(2)
-    wc = c1.selectbox("Poste", core.WORK_CENTERS.code,
-                      format_func=lambda c: f"{core.WC_NAME[c]} ({c})")
-    badge = c2.text_input("Badge opérateur (démo : 1001 à 1004)", value="1001" if wc == "ASSY1000"
-                          else ("1003" if wc == "INSP1000" else "1004"))
+    if ROLE == "operateur" and USER.get("badge"):
+        badge = USER["badge"]
+        mine = core.OPERATORS.get(badge, ("", []))[1] or list(core.WORK_CENTERS.code)
+        wc = c1.selectbox("Poste", mine, format_func=lambda c: f"{core.WC_NAME[c]} ({c})")
+        c2.text_input("Badge", value=badge, disabled=True)
+    else:
+        wc = c1.selectbox("Poste", core.WORK_CENTERS.code,
+                          format_func=lambda c: f"{core.WC_NAME[c]} ({c})")
+        badge = c2.text_input("Badge opérateur (démo : 1001 à 1004)",
+                              value="1001" if wc == "ASSY1000"
+                              else ("1003" if wc == "INSP1000" else "1004"))
     op_info = core.OPERATORS.get(badge)
     if not op_info:
         st.warning("Badge inconnu.")
@@ -277,6 +425,20 @@ def page_workstation() -> None:
         st.error(f"{name} n'est pas habilité au poste {core.WC_NAME[wc]}.")
         return
     st.success(f"Connecté : {name} · poste {core.WC_NAME[wc]}")
+
+    cur = mes.machine_state(wc)
+    m1, m2, m3 = st.columns([2, 2, 1])
+    if cur:
+        m1.markdown(f"État machine : {chip(cur['etat'], core.STATE_COLORS[cur['etat']])} "
+                    f"depuis {cur['debut']:%H:%M}" + (f" · {cur['motif']}" if cur["motif"] else ""),
+                    unsafe_allow_html=True)
+    new_state = m2.selectbox("Nouvel état", core.MACHINE_STATES, key=f"ms_{wc}",
+                             label_visibility="collapsed")
+    if m3.button("Changer l'état", key=f"msb_{wc}", width="stretch"):
+        mes.set_machine_state(wc, new_state, name)
+        mes.log(USER["login"], f"État {core.WC_NAME[wc]} : {new_state}")
+        flash(f"État du poste {core.WC_NAME[wc]} : {new_state}.", "info")
+        rerun()
 
     t1, t2 = st.columns(2)
     with t1.popover("🛑 Déclarer un arrêt", width="stretch"):
@@ -288,13 +450,14 @@ def page_workstation() -> None:
                 mes.declare_downtime(wc, cause, minutes, name, comment)
                 flash(f"Arrêt de {minutes} min enregistré ({cause}). Il compte dans le TRS.",
                       "warning")
-                st.rerun()
+                rerun()
     with t2.popover("🚨 Appel andon", width="stretch"):
         reason = st.selectbox("Motif", core.ANDON_REASONS, key=f"andon_r_{wc}")
         if st.button("Envoyer l'appel", key=f"andon_{wc}", type="primary"):
             mes.call_andon(wc, reason, name)
+            mes.log(USER["login"], f"Andon {core.WC_NAME[wc]} : {reason}")
             flash(f"Appel andon envoyé : {reason}. Le superviseur est alerté.", "error")
-            st.rerun()
+            rerun()
 
     q = mes.queue_for(wc)
     if q.empty:
@@ -318,11 +481,11 @@ def page_workstation() -> None:
                 if b.button("▶ Démarrer", key=f"start_{key}", width="stretch",
                             type="primary"):
                     mes.start_step(s.unit_id, s.operation, name)
-                    st.rerun()
+                    rerun()
                 if b.button("⚡ Simuler un signal automate (début)", key=f"plc_{key}",
                             width="stretch"):
                     mes.start_step(s.unit_id, s.operation, name, source="Automate (OPC UA)")
-                    st.rerun()
+                    rerun()
             elif s.operation == core.QC_OPERATION:
                 with b.form(f"qc_{key}"):
                     torque = st.number_input("Couple de serrage pédales (N·m) · 30 à 45",
@@ -345,14 +508,14 @@ def page_workstation() -> None:
                             + (" (hors limites de mesure)" if auto_nc and verdict == "Conforme"
                                else ""))
                         flash(f"{msg} {res}", "success" if ok else "warning")
-                        st.rerun()
+                        rerun()
             else:
                 b.caption(f"Démarré à {s.debut:%H:%M:%S} · source : {s.source}")
                 if b.button("■ Terminer", key=f"end_{key}", width="stretch",
                             type="primary"):
                     res = mes.finish_step(s.unit_id, s.operation)
                     flash(f"Opération {s.operation} terminée pour {s.unit_id}. {res}")
-                    st.rerun()
+                    rerun()
 
 
 def page_line() -> None:
@@ -365,12 +528,16 @@ def page_line() -> None:
         rows.append((wc, state, busy, q))
     cols = st.columns(len(rows))
     colors = {"En production": "🟢", "En attente": "🟡", "Libre": "⚪"}
-    h = st.session_state.history
+    h = STATE['history']
     for col, (wc, state, busy, q) in zip(cols, rows):
         with col.container(border=True):
             st.markdown(f"### {colors[state]} {wc.nom}")
             st.caption(wc.code)
             st.markdown(f"**{state}**")
+            ms = mes.machine_state(wc.code)
+            if ms:
+                st.markdown("Machine : " + chip(ms["etat"], core.STATE_COLORS[ms["etat"]])
+                            + f" depuis {ms['debut']:%H:%M}", unsafe_allow_html=True)
             if not busy.empty:
                 st.write("Unité : " + ", ".join(busy.unit_id))
             st.write(f"File : {len(q)} unité(s)")
@@ -386,7 +553,8 @@ def page_line() -> None:
                     f"{c['operateur']} · depuis {waited} min")
             if b.button("Prendre en charge", key=f"ack_{c['id']}"):
                 mes.acknowledge_andon(c["id"])
-                st.rerun()
+                mes.log(USER["login"], f"Andon n° {c['id']} pris en charge")
+                rerun()
     units = pd.DataFrame(mes.units)
     if units.empty:
         return
@@ -407,7 +575,7 @@ def page_oee() -> None:
     st.header("Performance : TRS (OEE)")
     st.caption("Historique simulé de 14 jours (2 équipes de 450 min). En production, ces "
                "données viendraient des états machine (OPC UA / MQTT) et des étapes du MES.")
-    h, dt = st.session_state.history, st.session_state.downtimes
+    h, dt = STATE['history'], STATE['downtimes']
     if mes.downtimes:
         live = pd.DataFrame(mes.downtimes)[["date", "equipe", "poste", "cause", "duree_min"]]
         dt = pd.concat([dt, live], ignore_index=True)
@@ -426,6 +594,23 @@ def page_oee() -> None:
     m = st.columns(4)
     for col, name in zip(m, ["TRS", "Disponibilité", "Performance", "Qualité"]):
         col.metric(name, fmt_pct(k[name]))
+    st.subheader("Aujourd'hui : journal d'état machine")
+    tl = mes.machine_timeline()
+    if tl.empty:
+        st.info("Aucun événement machine aujourd'hui.")
+    else:
+        av = mes.availability_today()
+        cols = st.columns(len(av))
+        for col, (_, r) in zip(cols, av.iterrows()):
+            col.metric(f"Disponibilité {r['nom']}", fmt_pct(r["Disponibilité"])
+                       if pd.notna(r["Disponibilité"]) else "—")
+        fig = px.timeline(tl, x_start="debut", x_end="fin", y="nom", color="etat",
+                          color_discrete_map=core.STATE_COLORS, hover_data=["motif"],
+                          title="États des postes depuis minuit")
+        fig.update_layout(height=260, margin=dict(t=40, b=10), yaxis_title=None,
+                          legend_title=None)
+        st.plotly_chart(fig, width="stretch")
+    st.subheader("Historique : 14 jours")
     st.latex(r"TRS = \frac{t_{marche}}{t_{requis}} \times "
              r"\frac{N_{total} \times t_{cycle}}{t_{marche}} \times \frac{N_{bonnes}}{N_{total}}")
 
@@ -515,7 +700,7 @@ def page_trace() -> None:
 
 def page_quality() -> None:
     st.header("Qualité")
-    hist = st.session_state.qc_history
+    hist = STATE['qc_history']
     live = pd.DataFrame(mes.inspections)
     data = pd.concat([hist, live], ignore_index=True) if not live.empty else hist
     data = data.dropna(subset=["couple_Nm"]).sort_values("horodatage")
@@ -595,7 +780,7 @@ def page_quality() -> None:
                         com = st.text_input("Analyse / action corrective")
                         if st.form_submit_button("Clôturer"):
                             mes.close_nc(n["nc_id"], dec, com)
-                            st.rerun()
+                            rerun()
                 else:
                     b.success(f"Clôturée · {n['decision']}")
                     if n["commentaire"]:
@@ -667,7 +852,7 @@ def page_integration() -> None:
     if a.button("Reprendre les envois en erreur", type="primary"):
         n = mes.retry_outbound()
         flash(f"{n} message(s) repris.", "info")
-        st.rerun()
+        rerun()
     states = b.multiselect("Filtrer par état", ["OK", "EN ATTENTE", "ENVOI", "ERREUR", "REFUS"],
                            default=["EN ATTENTE", "ERREUR", "REFUS"])
     view = ob[ob.etat.isin(states)] if states else ob
@@ -702,6 +887,40 @@ def page_integration() -> None:
         if sap.goods_movements:
             st.dataframe(pd.DataFrame(sap.goods_movements).drop(columns=["key"]).iloc[::-1],
                          hide_index=True, width="stretch")
+
+
+def page_admin() -> None:
+    st.header("Administration")
+    st.subheader("Comptes et rôles")
+    if DEMO_ACCOUNTS:
+        st.warning("Comptes de démonstration actifs. Pour de vrais comptes, ajoutez une "
+                   "section [users] dans les Secrets (voir README).")
+    st.dataframe(pd.DataFrame([{"identifiant": k, "nom": v["name"],
+                                "rôle": auth.ROLES[v["role"]], "badge": v.get("badge")}
+                               for k, v in USERS.items()]), hide_index=True, width="stretch")
+    acc = pd.DataFrame([{"écran": p, **{auth.ROLES[r]: ("✓" if p in auth.allowed_pages(r, PAGES)
+                                                       else "") for r in auth.ROLES}}
+                        for p in PAGES])
+    with st.expander("Matrice des droits par écran"):
+        st.dataframe(acc, hide_index=True, width="stretch")
+    with st.expander("Générer l'empreinte d'un mot de passe (pour les Secrets)"):
+        pw = st.text_input("Mot de passe", type="password", key="hash_pw")
+        if pw:
+            st.code(f'password_sha256 = "{auth.sha256(pw)}"', language="toml")
+    st.subheader("Journal d'audit")
+    if mes.audit:
+        st.dataframe(pd.DataFrame(mes.audit[::-1]), hide_index=True, width="stretch")
+    st.subheader("Données")
+    path = SHARED["store"].path
+    st.caption(f"État partagé enregistré dans {path.name} "
+               f"({path.stat().st_size / 1024:.0f} Ko). Il est commun à tous les utilisateurs "
+               "et survit aux rechargements, mais pas à un redémarrage du serveur Streamlit."
+               if path.exists() else "État non encore enregistré.")
+    if st.button("Réinitialiser la démonstration", type="primary"):
+        reset_state()
+        STATE["mes"].log(USER["login"], "Réinitialisation des données")
+        flash("Données réinitialisées.", "info")
+        rerun()
 
 
 def page_about() -> None:
@@ -747,4 +966,6 @@ contexte de l'industrie 4.0* (ÉTS, 2026).
     "Rapports et exports": page_reports,
     "Supervision de l'intégration": page_integration,
     "À propos": page_about,
+    "Administration": page_admin,
 }[page]()
+save_state()

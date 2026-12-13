@@ -113,6 +113,11 @@ WORK_INSTRUCTIONS = {
 }
 SAFETY_NOTE = "Port des lunettes et des gants obligatoire au poste."
 
+MACHINE_STATES = ["Marche", "Attente", "Réglage", "Arrêt", "Bloqué"]
+STATE_COLORS = {"Marche": "#107e3e", "Attente": "#e9730c", "Réglage": "#0a6ed1",
+                "Arrêt": "#bb0000", "Bloqué": "#6a6d70"}
+PRIORITIES = ["Urgente", "Haute", "Normale", "Basse"]
+
 ANDON_REASONS = ["Manque de composants", "Problème qualité", "Panne équipement",
                  "Besoin d'aide", "Sécurité"]
 
@@ -274,6 +279,57 @@ class Mes:
     downtimes: list = field(default_factory=list)
     andon_calls: list = field(default_factory=list)
     nonconformities: list = field(default_factory=list)
+    machine_events: list = field(default_factory=list)
+    priorities: dict = field(default_factory=dict)
+    audit: list = field(default_factory=list)
+
+    # --- journal d'audit, priorités, état machine ------------------------------------
+    def log(self, user: str, action: str) -> None:
+        self.audit.append({"horodatage": now(), "utilisateur": user, "action": action})
+        del self.audit[:-500]
+
+    def priority(self, order_number: str) -> str:
+        return self.priorities.get(order_number, "Normale")
+
+    def set_priority(self, order_number: str, prio: str) -> None:
+        self.priorities[order_number] = prio
+
+    def set_machine_state(self, work_center: str, state: str, operator: str,
+                          reason: str = "", at: datetime | None = None) -> None:
+        self.machine_events.append({"poste": work_center, "etat": state, "debut": at or now(),
+                                    "operateur": operator, "motif": reason})
+
+    def machine_state(self, work_center: str) -> dict | None:
+        ev = [e for e in self.machine_events if e["poste"] == work_center]
+        return ev[-1] if ev else None
+
+    def machine_timeline(self, since: datetime | None = None) -> pd.DataFrame:
+        """Intervalles d'état par poste, du premier événement depuis ``since`` jusqu'à maintenant."""
+        since = since or now().replace(hour=0, minute=0, second=0)
+        rows = []
+        for wc in WORK_CENTERS.code:
+            ev = sorted([e for e in self.machine_events if e["poste"] == wc],
+                        key=lambda e: e["debut"])
+            for i, e in enumerate(ev):
+                end = ev[i + 1]["debut"] if i + 1 < len(ev) else now()
+                start = max(e["debut"], since)
+                if end <= since:
+                    continue
+                rows.append({"poste": wc, "nom": WC_NAME[wc], "etat": e["etat"],
+                             "debut": start, "fin": end, "motif": e["motif"],
+                             "duree_min": (end - start).total_seconds() / 60})
+        return pd.DataFrame(rows)
+
+    def availability_today(self) -> pd.DataFrame:
+        tl = self.machine_timeline()
+        if tl.empty:
+            return pd.DataFrame()
+        piv = tl.pivot_table(index="nom", columns="etat", values="duree_min", aggfunc="sum",
+                             fill_value=0)
+        planned = piv.drop(columns=[c for c in ["Bloqué"] if c in piv]).sum(axis=1)
+        run = piv["Marche"] if "Marche" in piv else 0
+        piv["Disponibilité"] = run / planned.where(planned > 0)
+        return piv.reset_index()
 
     # --- synchronisation SAP → MES -------------------------------------------
     def sync(self, max_retries: int = 20) -> str:
@@ -689,4 +745,23 @@ def build_demo() -> Mes:
         mes.finish_step("1000143-01", op)
     mes.sync()
     mes.updates_log.clear()
+    mes.set_priority("1000146", "Haute")
+    mes.set_priority("1000144", "Basse")
+    seed_machine_events(mes)
     return mes
+
+
+def seed_machine_events(mes: Mes, seed: int = 11) -> None:
+    """Journal d'état machine du jour depuis 6 h (ou les 8 dernières heures)."""
+    rng = random.Random(seed)
+    start = max(now().replace(hour=6, minute=0, second=0), now() - timedelta(hours=8))
+    if start >= now():
+        start = now() - timedelta(hours=8)
+    for wc in WORK_CENTERS.code:
+        t = start
+        while t < now() - timedelta(minutes=20):
+            state = rng.choices(MACHINE_STATES[:4], weights=[70, 12, 8, 6])[0]
+            reason = "" if state == "Marche" else rng.choice(DOWNTIME_CAUSES)
+            mes.set_machine_state(wc, state, "Système", reason, at=t)
+            t += timedelta(minutes=rng.randint(15, 70) if state == "Marche" else rng.randint(4, 20))
+        mes.set_machine_state(wc, "Marche", "Système", at=t)
