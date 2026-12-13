@@ -15,7 +15,7 @@ import threading
 from pathlib import Path
 
 DEFAULT_PATH = Path(os.environ.get("MES_STATE_PATH", Path(__file__).parent / "data" / "mes_state.pkl"))
-VERSION = 4  # à incrémenter quand la structure de l'état change
+VERSION = 5  # à incrémenter quand la structure de l'état change
 
 
 class Store:
@@ -34,9 +34,15 @@ class Store:
 
     def save(self, state: dict) -> None:
         state["version"] = VERSION
+        try:
+            data = pickle.dumps(state)
+        except (pickle.PicklingError, TypeError, AttributeError) as exc:
+            # Ne jamais bloquer l'application : l'état reste en mémoire
+            print(f"[store] sauvegarde ignorée : {exc}")
+            return
         with self.lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
             with os.fdopen(fd, "wb") as f:
-                pickle.dump(state, f)
+                f.write(data)
             os.replace(tmp, self.path)  # écriture atomique

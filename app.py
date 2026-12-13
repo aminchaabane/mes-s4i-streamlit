@@ -92,24 +92,40 @@ def fresh_state() -> dict:
             "qc_history": core.simulate_inspections()}
 
 
+def code_version() -> str:
+    """Empreinte du code métier : un nouveau déploiement crée un nouvel état partagé.
+
+    Streamlit recharge les modules modifiés sans vider st.cache_resource ; l'ancien état
+    contiendrait alors des objets de classes périmées, impossibles à sérialiser."""
+    import hashlib
+    from pathlib import Path
+    h = hashlib.sha256()
+    for name in ("mes_core.py", "sap_odata.py", "store.py"):
+        h.update((Path(__file__).parent / name).read_bytes())
+    return h.hexdigest()[:12]
+
+
 @st.cache_resource
-def shared() -> dict:
+def shared(version: str) -> dict:
     """État unique partagé par toutes les sessions, rechargé depuis le disque."""
     store = Store()
     state = store.load()
-    if not state or state.get("mode") != MODE:
+    if not state or state.get("mode") != MODE or state.get("code") != version:
         state = fresh_state()
+        state["code"] = version
         store.save(state)
     return {"store": store, "state": state}
 
 
-SHARED = shared()
+SHARED = shared(code_version())
 STATE = SHARED["state"]
 
 
 def reset_state() -> None:
+    code = STATE.get("code")
     STATE.clear()
     STATE.update(fresh_state())
+    STATE["code"] = code
     save_state()
 
 
