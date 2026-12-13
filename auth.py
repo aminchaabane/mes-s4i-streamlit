@@ -26,12 +26,22 @@ ROLES = {
 # Écrans accessibles par rôle
 ACCESS = {
     "admin": "*",
-    "planificateur": ["Vue d'ensemble", "Tableau de bord des OF", "Performance TRS", "Qualité", "Traçabilité",
-                      "Rapports et exports", "Supervision de l'intégration", "À propos"],
-    "superviseur": ["Vue d'ensemble", "Tableau de bord des OF", "Lancement des OF", "Poste de travail",
-                    "Vue de ligne", "Performance TRS", "Qualité", "Traçabilité",
-                    "Rapports et exports", "Supervision de l'intégration", "À propos"],
-    "operateur": ["Vue d'ensemble", "Poste de travail", "Vue de ligne", "Traçabilité", "À propos"],
+    "planificateur": ["Vue d'ensemble", "Ordres de fabrication", "Lancement", "Performance TRS",
+                      "Rapports et exports", "Qualité", "Traçabilité", "Intégration SAP",
+                      "À propos"],
+    "superviseur": ["Vue d'ensemble", "Ordres de fabrication", "Lancement", "Performance TRS",
+                    "Rapports et exports", "Poste de travail", "Vue de ligne", "Qualité",
+                    "Traçabilité", "Intégration SAP", "À propos"],
+    "operateur": ["Poste de travail", "Vue de ligne", "Vue d'ensemble", "Traçabilité",
+                  "À propos"],
+}
+
+# Écran d'accueil par rôle
+HOME = {
+    "admin": "Vue d'ensemble",
+    "planificateur": "Ordres de fabrication",
+    "superviseur": "Vue d'ensemble",
+    "operateur": "Poste de travail",
 }
 
 

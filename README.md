@@ -8,24 +8,44 @@ SAP S/4HANA, la passerelle Ignition et les automates sont **simulés** : l'appli
 sans aucun système externe.
 
 ## Écrans
-| Écran | Rôle |
-| --- | --- |
-| Vue d'ensemble | Indicateurs de l'usine, OF prioritaires, état des postes, état du lien SAP |
-| Tableau de bord des OF | Lecture filtrée depuis SAP (dates, poste), recherche, priorités, mise en attente, confirmation globale (CO15), écart atelier/SAP |
-| Lancement des OF | Superviseur : éclatement d'un OF en unités sérialisées |
-| Poste de travail | Opérateur (badge) : instructions de travail, démarrer/terminer, contrôle qualité avec mesures et codes de défaut, déclaration d'arrêt, appel andon |
-| Vue de ligne | Andon : état des postes, appels andon à prendre en charge, avancement de chaque unité |
-| Performance TRS | Disponibilité du jour (journal machine), cartes TRS par poste, journal des événements, Pareto des arrêts, temps réels vs gamme |
-| Qualité | Cartes de contrôle I-MR, Cpk, Pareto des défauts, non-conformités, inspection libre (min/max/mesure) |
-| Rapports et exports | Production par heure, activité par poste et opérateur, 8 exports CSV |
-| Traçabilité | Généalogie unité ↔ composants ↔ lots, recherche aval par lot |
-| Supervision de l'intégration | File d'envoi idempotente (OK/ERREUR/REFUS), rapprochement, confirmations et mouvements SAP |
+Le menu est groupé en quatre sections, avec une icône par écran. Chaque rôle n'y voit que ses
+écrans et arrive sur son écran d'accueil (opérateur → Poste de travail, planificateur → Ordres
+de fabrication, superviseur et administrateur → Vue d'ensemble).
 
-Un bandeau d'alertes signale les problèmes (synchronisation SAP, envois en erreur, andon,
-non-conformités ouvertes, composants manquants). L'écran *Lancement des OF* peut produire d'un
-clic toutes les unités d'un OF (mode simulation seulement).
+| Section | Écran | Contenu |
+| --- | --- | --- |
+| Pilotage | Vue d'ensemble | Indicateurs de l'usine, OF prioritaires, état des postes et du lien SAP (rafraîchi toutes les 15 s) |
+| Pilotage | Ordres de fabrication | Filtres, recherche, tableau cliquable : un clic ouvre le détail de l'OF (priorité, mise en attente, confirmation CO15, lancement, opérations SAP, SFC, confirmations) |
+| Pilotage | Lancement | Éclatement d'un OF en unités sérialisées, production simulée |
+| Pilotage | Performance TRS | Disponibilité, cartes TRS par poste, journal des événements, Pareto des arrêts |
+| Pilotage | Rapports et exports | Production par heure, activité par poste et opérateur, exports CSV (format Excel québécois) |
+| Atelier | Poste de travail | Écran opérateur inspiré du POD de SAP Digital Manufacturing (voir plus bas) |
+| Atelier | Vue de ligne | Andon : état des postes, appels à prendre en charge, avancement des unités (rafraîchi toutes les 10 s) |
+| Qualité | Qualité | Cartes I-MR, Cpk, Pareto, non-conformités cliquables, inspection libre |
+| Qualité | Traçabilité | Généalogie unité ↔ composants ↔ lots, recherche aval par lot |
+| Système | Intégration SAP | File d'envoi cliquable (détail, renvoi d'un message), rapprochement, envoi immédiat |
+| Système | Administration | Comptes, matrice des droits, journal d'audit, réinitialisation |
 
-La barre latérale contient un simulateur SAP (CO01, libération, TECO, panne du SAP Gateway).
+### Poste de travail (style POD)
+- Barre du haut : poste, badge, champ de scan du SFC, heure, **mode kiosque** (gros boutons pour tablette).
+- Barre d'actions à gauche : *Démarrer*, *Terminer*, *Démarrage rapide*, *Non-conformité*, *Annuler*.
+- Au centre : liste de travail cliquable, activités de l'opération, fiche du SFC avec temps écoulé.
+- À droite, onglets : instructions de travail, composants, collecte de données, historique du SFC,
+  machine et andon.
+- **Annulation pendant 30 s** : une fin d'opération n'est envoyée à SAP qu'après 30 s ; d'ici
+  là, *Annuler* la retire sans rien transmettre.
+- Au contrôle qualité, *Terminer* ouvre une fenêtre de collecte des mesures.
+
+### Cohérence et retours
+- Pastilles d'état colorées, libellés de colonnes en français, dates AAAA-MM-JJ et décimales
+  avec virgule, en-tête identique sur chaque écran.
+- Notifications (toasts) après chaque action, fenêtres de confirmation pour les actions
+  sensibles (mise en attente, confirmation finale, rebut, TECO, réinitialisation), indicateur
+  d'attente pendant les appels SAP.
+- Barre d'en-tête avec l'environnement (DÉMO ou SAP RÉEL) et un centre d'alertes 🔔.
+
+La barre latérale contient l'état de la synchronisation, la file vers SAP et le simulateur SAP
+(CO01, libération, TECO, panne du SAP Gateway).
 
 ## Connexion, rôles et données partagées
 
@@ -90,4 +110,8 @@ Limites actuelles :
 - `sap_odata.py` : client OData pour un vrai SAP (mode « reel »).
 - `auth.py` : comptes, rôles et droits par écran.
 - `store.py` : sauvegarde de l'état partagé.
-- `app.py` : interface Streamlit.
+- `app.py` : point d'entrée (état partagé, connexion, navigation, barre latérale).
+- `views.py` : écrans de pilotage, qualité et système.
+- `pod.py` : poste de travail opérateur (POD).
+- `ui.py` : style, pastilles, tableaux, formats et notifications communs.
+- `ctx.py` : contexte partagé entre app.py et les écrans.

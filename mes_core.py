@@ -296,6 +296,8 @@ class Mes:
     priorities: dict = field(default_factory=dict)
     audit: list = field(default_factory=list)
     holds: dict = field(default_factory=dict)  # OF mis en attente dans le MES -> motif
+    grace_s: int = 30  # délai d'annulation avant l'envoi à SAP
+    _meta: tuple | None = None
     free_inspections: list = field(default_factory=list)
 
     # --- mise en attente, confirmation globale, inspection libre ---------------------
@@ -471,6 +473,7 @@ class Mes:
                     at: datetime | None = None, send: bool = True) -> str:
         st = self.steps[(unit_id, op)]
         unit = next(u for u in self.units if u["unit_id"] == unit_id)
+        self._meta = (unit_id, op)
         st["fin"] = at or now()
         if st["debut"] is None:
             st["debut"] = st["fin"]
@@ -482,13 +485,13 @@ class Mes:
                                      "operateur": st["operateur"],
                                      "verdict": "Conforme" if conforming else "Non conforme",
                                      "defaut": defect, **(measures or {})})
-            if not conforming:
-                self.nonconformities.append({
-                    "nc_id": f"NC-{len(self.nonconformities) + 1:04d}", "unit_id": unit_id,
-                    "OF": unit["order_number"], "defaut": defect,
-                    "libelle": DEFECT_CODES.get(defect, ""), "detectee_le": st["fin"],
-                    "operateur": st["operateur"], "statut": "Ouverte", "decision": None,
-                    "commentaire": ""})
+        if not conforming:
+            self.nonconformities.append({
+                "nc_id": f"NC-{len(self.nonconformities) + 1:04d}", "unit_id": unit_id,
+                "OF": unit["order_number"], "operation": op, "defaut": defect,
+                "libelle": DEFECT_CODES.get(defect, ""), "detectee_le": st["fin"],
+                "operateur": st["operateur"], "statut": "Ouverte", "decision": None,
+                "commentaire": ""})
         # 1) on termine d'abord dans la base MES, 2) on met en file, 3) envoi immédiat
         self._enqueue("CONF_OPERATION", {
             "order_number": unit["order_number"], "operation": op, "good": good,
@@ -519,15 +522,21 @@ class Mes:
             self._enqueue("GOODS_MVT", {"mvt": "101", "order_number": unit["order_number"],
                                         "material": unit["material"], "qty": 1,
                                         "batch": unit_id})
-        return self.send_pending(limit=50) if send else "En file d'envoi"
+        self._meta = None
+        if not send:
+            return "En file d'envoi"
+        if self.grace_s:
+            return f"Envoi à SAP dans {self.grace_s} s (annulable d'ici là)."
+        return self.send_pending(limit=50)
 
     # --- file d'envoi « stocker puis transmettre » -----------------------------
-    def _enqueue(self, kind: str, payload: dict) -> None:
+    def _enqueue(self, kind: str, payload: dict, meta: tuple | None = None) -> None:
         if kind == "GOODS_MVT" and not getattr(self.sap, "supports_goods_movements", True):
             return  # service SAP sans entité de mouvement de stock : rien à transmettre
         self.outbound.append({"message_id": str(uuid.uuid4()), "type": kind,
                               "payload": payload, "etat": "EN ATTENTE", "tentatives": 0,
-                              "reponse": "", "cree_le": now(), "maj_le": now()})
+                              "reponse": "", "cree_le": now(), "maj_le": now(),
+                              "meta": meta or self._meta})
 
     def _send(self, msg: dict) -> None:
         msg["etat"] = "ENVOI"
@@ -544,8 +553,10 @@ class Mes:
             msg["etat"], msg["reponse"] = "ERREUR", str(exc)
         msg["maj_le"] = now()
 
-    def send_pending(self, limit: int = 20) -> str:
-        pending = [m for m in self.outbound if m["etat"] == "EN ATTENTE"][:limit]
+    def send_pending(self, limit: int = 20, min_age_s: int = 0) -> str:
+        cutoff = now() - timedelta(seconds=min_age_s)
+        pending = [m for m in self.outbound
+                   if m["etat"] == "EN ATTENTE" and m["cree_le"] <= cutoff][:limit]
         for m in pending:
             self._send(m)
         states = [m["etat"] for m in pending]
@@ -557,7 +568,9 @@ class Mes:
                 f"(seront repris), {states.count('REFUS')} refusé(s)")
 
     def retry_outbound(self, limit: int = 20) -> int:
-        todo = [m for m in self.outbound if m["etat"] in ("ERREUR", "EN ATTENTE")][:limit]
+        cutoff = now() - timedelta(seconds=self.grace_s)
+        todo = [m for m in self.outbound if m["etat"] == "ERREUR"
+                or (m["etat"] == "EN ATTENTE" and m["cree_le"] <= cutoff)][:limit]
         for m in todo:
             self._send(m)
         return len(todo)
@@ -634,6 +647,35 @@ class Mes:
                 done += 1
         sent = self.send_pending(limit=10_000)
         return f"{done} unité(s) terminée(s), {scrap} rebutée(s). {sent}"
+
+    # --- annulation de la dernière action (pendant le délai de grâce) ----------------
+    def undo_start(self, unit_id: str, op: str) -> str:
+        st = self.steps[(unit_id, op)]
+        if st["status"] != "En cours":
+            return "Rien à annuler : l'opération n'est pas en cours."
+        st.update(status="A faire", debut=None, operateur=None, source=None)
+        return f"Démarrage de l'opération {op} annulé pour {unit_id}."
+
+    def undo_finish(self, unit_id: str, op: str) -> str:
+        st = self.steps[(unit_id, op)]
+        if st["status"] != "Termine" or op == QC_OPERATION:
+            return "Annulation impossible pour cette opération."
+        msgs = [m for m in self.outbound if m.get("meta") == (unit_id, op)]
+        if any(m["etat"] != "EN ATTENTE" for m in msgs):
+            return ("Déjà transmis à SAP : l'annulation doit se faire dans SAP "
+                    "(annulation de confirmation, CO13).")
+        nxt = ROUTING.operation.tolist()
+        idx = nxt.index(op)
+        if idx + 1 < len(nxt) and self.steps[(unit_id, nxt[idx + 1])]["status"] != "A faire":
+            return "L'opération suivante a déjà commencé : annulation impossible."
+        self.outbound = [m for m in self.outbound if m.get("meta") != (unit_id, op)]
+        if op == STAGING_OPERATION:
+            self.genealogy = [g for g in self.genealogy if g["unit_id"] != unit_id]
+        unit = next(u for u in self.units if u["unit_id"] == unit_id)
+        if unit["etat"] == "Terminé":
+            unit["etat"] = "En cours"
+        st.update(status="En cours", fin=None)
+        return f"Fin de l'opération {op} annulée pour {unit_id} : rien n'a été envoyé à SAP."
 
     # --- alertes -----------------------------------------------------------------
     def alerts(self) -> list[tuple[str, str]]:
@@ -785,7 +827,7 @@ def build_demo() -> Mes:
     sap.create_order("DXTR1034", 3, number="1000143", start=t0)
     sap.create_order("DXTR3034", 2, number="1000144", start=t0, release=False)
     sap.create_order("DXTR1034", 3, number="1000146", start=now())
-    mes = Mes(sap=sap)
+    mes = Mes(sap=sap, grace_s=0)
     mes.sync()
     # OF 1000142 : produit entièrement, un vélo terminé, un vélo en cours d'emballage
     mes.launch("1000142")
@@ -802,6 +844,7 @@ def build_demo() -> Mes:
         mes.finish_step("1000143-01", op)
     mes.sync()
     mes.updates_log.clear()
+    mes.grace_s = 30
     mes.set_priority("1000146", "Haute")
     mes.set_priority("1000144", "Basse")
     seed_machine_events(mes)
