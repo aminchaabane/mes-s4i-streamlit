@@ -223,6 +223,19 @@ class SapSimulator:
             raise SapRefusal(f"OF {of} inexistant")
         if order["status"] in ("TECO", "CRTD"):
             raise SapRefusal(f"OF {of} au statut {order['status']} : confirmation impossible")
+        if not op:  # confirmation d'OF (BAPI_PRODORDCONF_CREATE_HDR, équivalent CO15)
+            total = order["qty_confirmed"] + payload["good"]
+            if total > order["qty_planned"]:
+                raise SapRefusal(f"Quantité {total} > quantité prévue {order['qty_planned']}")
+            order["qty_confirmed"] = total
+            order["status"] = "CNF" if payload.get("final") or total >= order["qty_planned"] else "PCNF"
+            order["changed_at"] = now()
+            self.received_keys.add(key)
+            conf_no = f"{len(self.confirmations) + 1:08d}"
+            self.confirmations.append({"confirmation": conf_no, "key": key, **payload,
+                                       "posted_at": now()})
+            self.changed_at = now()
+            return f"Confirmation d'OF {conf_no} créée"
         good, scrap = self.op_confirmed[(of, op)]
         new_total = good + scrap + payload["good"] + payload["scrap"]
         if new_total > order["qty_planned"]:  # contrôle ajouté dans la méthode ABAP
@@ -282,6 +295,50 @@ class Mes:
     machine_events: list = field(default_factory=list)
     priorities: dict = field(default_factory=dict)
     audit: list = field(default_factory=list)
+    holds: dict = field(default_factory=dict)  # OF mis en attente dans le MES -> motif
+    free_inspections: list = field(default_factory=list)
+
+    # --- mise en attente, confirmation globale, inspection libre ---------------------
+    def hold(self, order_number: str, reason: str) -> None:
+        self.holds[order_number] = reason
+
+    def release_hold(self, order_number: str) -> None:
+        self.holds.pop(order_number, None)
+
+    def confirm_order(self, order_number: str, qty: int, final: bool) -> str:
+        """Confirmation globale d'un OF non suivi unité par unité (CO15)."""
+        if any(u["order_number"] == order_number for u in self.units):
+            return ("OF suivi unité par unité dans le MES : les confirmations partent "
+                    "déjà opération par opération.")
+        self._enqueue("CONF_ORDER", {"order_number": order_number, "operation": "",
+                                     "good": int(qty), "scrap": 0, "final": final,
+                                     "start": None, "end": now()})
+        return self.send_pending()
+
+    def add_inspection(self, order_number: str, characteristic: str, lsl: float | None,
+                       usl: float | None, measured: float, defect_qty: int, notes: str,
+                       user: str) -> str:
+        ok = (lsl is None or measured >= lsl) and (usl is None or measured <= usl)
+        result = "Conforme" if ok and defect_qty == 0 else "Non conforme"
+        self.free_inspections.append({"horodatage": now(), "OF": order_number,
+                                      "caracteristique": characteristic, "min": lsl, "max": usl,
+                                      "mesure": measured, "qte_defauts": int(defect_qty),
+                                      "resultat": result, "notes": notes, "controleur": user})
+        return result
+
+    def machine_events_log(self, limit: int = 50) -> pd.DataFrame:
+        rows = []
+        for wc in WORK_CENTERS.code:
+            ev = sorted([e for e in self.machine_events if e["poste"] == wc],
+                        key=lambda e: e["debut"])
+            for i, e in enumerate(ev):
+                nxt = ev[i + 1]["debut"] if i + 1 < len(ev) else None
+                rows.append({"quand": e["debut"], "poste": WC_NAME[wc], "etat": e["etat"],
+                             "motif": e["motif"] or "—", "operateur": e["operateur"],
+                             "duree": (f"{(nxt - e['debut']).total_seconds() / 60:.0f} min"
+                                       if nxt else "en cours")})
+        df = pd.DataFrame(rows)
+        return df.sort_values("quand", ascending=False).head(limit) if not df.empty else df
 
     # --- journal d'audit, priorités, état machine ------------------------------------
     def log(self, user: str, action: str) -> None:
@@ -391,7 +448,7 @@ class Mes:
         rows = []
         ops = list(ROUTING.operation)
         for u in self.units:
-            if u["etat"] != "En cours":
+            if u["etat"] != "En cours" or u["order_number"] in self.holds:
                 continue
             for idx, op in enumerate(ops):
                 st = self.steps[(u["unit_id"], op)]
@@ -476,7 +533,7 @@ class Mes:
         msg["etat"] = "ENVOI"
         msg["tentatives"] += 1
         try:
-            if msg["type"] == "CONF_OPERATION":
+            if msg["type"] in ("CONF_OPERATION", "CONF_ORDER"):
                 msg["reponse"] = self.sap.post_confirmation(msg["message_id"], msg["payload"])
             else:
                 msg["reponse"] = self.sap.post_goods_movement(msg["message_id"], msg["payload"])

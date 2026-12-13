@@ -26,12 +26,12 @@ ROLES = {
 # Écrans accessibles par rôle
 ACCESS = {
     "admin": "*",
-    "planificateur": ["Tableau de bord des OF", "Performance TRS", "Qualité", "Traçabilité",
+    "planificateur": ["Vue d'ensemble", "Tableau de bord des OF", "Performance TRS", "Qualité", "Traçabilité",
                       "Rapports et exports", "Supervision de l'intégration", "À propos"],
-    "superviseur": ["Tableau de bord des OF", "Lancement des OF", "Poste de travail",
+    "superviseur": ["Vue d'ensemble", "Tableau de bord des OF", "Lancement des OF", "Poste de travail",
                     "Vue de ligne", "Performance TRS", "Qualité", "Traçabilité",
                     "Rapports et exports", "Supervision de l'intégration", "À propos"],
-    "operateur": ["Poste de travail", "Vue de ligne", "Traçabilité", "À propos"],
+    "operateur": ["Vue d'ensemble", "Poste de travail", "Vue de ligne", "Traçabilité", "À propos"],
 }
 
 

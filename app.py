@@ -166,8 +166,10 @@ def login_screen() -> None:
                     rerun()
                 st.error("Identifiant ou mot de passe incorrect.")
         if DEMO_ACCOUNTS:
-            st.caption("Comptes de démonstration (mot de passe = identifiant) :")
-            st.dataframe(pd.DataFrame([{"identifiant": k, "rôle": auth.ROLES[v["role"]],
+            st.caption("Comptes de démonstration : le mot de passe est le même mot que "
+                       "l'identifiant (ex. planif / planif).")
+            st.dataframe(pd.DataFrame([{"identifiant": k, "mot de passe": k,
+                                        "rôle": auth.ROLES[v["role"]],
                                         "nom": v["name"]} for k, v in USERS.items()]),
                          hide_index=True, width="stretch")
 
@@ -183,6 +185,7 @@ ROLE = USER["role"]
 # Barre latérale : navigation et simulateur SAP
 # ---------------------------------------------------------------------------
 PAGES = [
+    "Vue d'ensemble",
     "Tableau de bord des OF",
     "Lancement des OF",
     "Poste de travail",
@@ -286,14 +289,116 @@ if ALERTS:
 # ---------------------------------------------------------------------------
 # Écrans
 # ---------------------------------------------------------------------------
+def page_overview() -> None:
+    st.header("Vue d'ensemble de l'usine")
+    st.caption("État en direct des OF, des postes et de la qualité.")
+    o = mes.orders
+    units = pd.DataFrame(mes.units)
+    running_of = set(units[units.etat == "En cours"].order_number) if not units.empty else set()
+    launched = set(units.order_number) if not units.empty else set()
+    released = (o[o.status.isin(["REL", "PCNF"]) & ~o.order_number.isin(launched)]
+                if not o.empty else o)
+    insp = pd.DataFrame(mes.inspections)
+    free = pd.DataFrame(mes.free_inspections)
+    n_insp = len(insp) + len(free)
+    n_fail = (int((insp.verdict == "Non conforme").sum()) if not insp.empty else 0) + \
+             (int((free.resultat == "Non conforme").sum()) if not free.empty else 0)
+    states = {wc: (mes.machine_state(wc) or {}).get("etat", "—") for wc in core.WORK_CENTERS.code}
+    c = st.columns(5)
+    c[0].metric("OF en cours", len(running_of - set(mes.holds)))
+    c[1].metric("OF libérés à lancer", len(released))
+    c[2].metric("OF en attente", len(mes.holds))
+    c[3].metric("Taux d'échec qualité", fmt_pct(n_fail / n_insp) if n_insp else "—",
+                help="Contrôles au poste qualité et inspections libres de la session.")
+    c[4].metric("Postes en marche",
+                f"{sum(v == 'Marche' for v in states.values())}/{len(states)}")
+
+    left, right = st.columns([2, 1])
+    with left.container(border=True):
+        st.subheader("OF prioritaires")
+        st.caption("Triés par priorité, puis par date de début")
+        if o.empty:
+            st.info("Aucun OF synchronisé.")
+        else:
+            t = o.copy()
+            t["priorité"] = t.order_number.map(mes.priority)
+            t["_r"] = t["priorité"].map(core.PRIORITIES.index)
+            t = t[~t.status.isin(["TECO"])].sort_values(["_r", "start_date"]).head(8)
+            dot = {"REL": "🔵", "PCNF": "🟢", "CNF": "⚫", "CNF DLV": "⚫", "CRTD": "⚪",
+                   "TECO": "⚫"}
+            t["statut"] = [("🟠 En attente (MES)" if n in mes.holds else
+                            f"{dot.get(st_, '⚪')} {st_}") for n, st_ in zip(t.order_number, t.status)]
+            t["article"] = t.material.map(lambda m: f"{m} – {core.MATERIALS.get(m, '')}")
+            st.dataframe(t[["order_number", "priorité", "article", "qty_planned", "statut",
+                            "start_date"]], hide_index=True, width="stretch",
+                         column_config={"order_number": "OF", "qty_planned": "Qté",
+                                        "start_date": "Début"})
+    with right.container(border=True):
+        st.subheader("Postes de travail")
+        st.caption("État machine en direct")
+        for wc in core.WORK_CENTERS.code:
+            ev = mes.machine_state(wc)
+            stt = ev["etat"] if ev else "—"
+            st.markdown(f"**{core.WC_NAME[wc]}** · {wc}  \n"
+                        + chip(stt, core.STATE_COLORS.get(stt, "#6a6d70"))
+                        + (f" <small>{ev['motif']}</small>" if ev and ev["motif"] else ""),
+                        unsafe_allow_html=True)
+    with st.container(border=True):
+        st.subheader("Intégration SAP S/4HANA")
+        hb = mes.heartbeat
+        a, b, c2, d = st.columns(4)
+        a.markdown("**Mode** : " + ("SAP réel" if REAL_MODE else "simulation"))
+        b.markdown("**Dernière synchro** : " + (f"{hb['last_run']:%H:%M:%S} ({hb['result']})"
+                                                 if hb else "—"))
+        c2.markdown("**Envois en attente** : "
+                    + str(sum(m["etat"] in ("EN ATTENTE", "ERREUR") for m in mes.outbound)))
+        if d.button("Tester le lien SAP", width="stretch"):
+            flash(sap.ping() if REAL_MODE else
+                  ("Simulateur SAP disponible." if sap.available else "Simulateur SAP coupé."),
+                  "info")
+            rerun()
+
+
 def page_dashboard() -> None:
     st.header("Tableau de bord des ordres de fabrication")
     st.caption("Copie locale des OF lus dans SAP (service OData Z_E1_034_PRODORD_SRV). "
                "Les écrans lisent uniquement la base MES, jamais SAP.")
+    with st.container(border=True):
+        st.markdown("**Synchroniser depuis SAP**")
+        f1, f2, f3, f4 = st.columns([1, 1, 1, 1])
+        d_from = f1.date_input("Début à partir du", value=None, key="f_from")
+        d_to = f2.date_input("Début jusqu'au", value=None, key="f_to")
+        wc_f = f3.selectbox("Poste", ["Tous"] + list(core.WORK_CENTERS.code), key="f_wc",
+                            format_func=lambda c: "Tous les postes" if c == "Tous"
+                            else core.WC_NAME[c])
+        f4.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        if f4.button("⬇ Lire les OF dans SAP", type="primary", width="stretch"):
+            flash(mes.sync(), "info")
+            mes.log(USER["login"], "Synchronisation manuelle")
+            rerun()
     o = mes.orders.copy()
     if o.empty:
         st.info("Aucun OF synchronisé.")
         return
+    search = st.text_input("🔍 Rechercher un OF ou un article", key="f_search")
+    if d_from:
+        o = o[pd.to_datetime(o.start_date) >= pd.Timestamp(d_from)]
+    if d_to:
+        o = o[pd.to_datetime(o.start_date) <= pd.Timestamp(d_to)]
+    if wc_f != "Tous" and not mes.operations.empty:
+        ofs = set(mes.operations[mes.operations.poste == wc_f].order_number)
+        o = o[o.order_number.isin(ofs)]
+    if search:
+        mask = o.order_number.str.contains(search, case=False) | \
+            o.material.str.contains(search, case=False) | \
+            o.material.map(lambda m: core.MATERIALS.get(m, "")).str.contains(search, case=False)
+        o = o[mask]
+    st.caption(f"{len(o)} OF affiché(s). Les filtres s'appliquent à la copie locale "
+               "des OF lus dans SAP.")
+    if o.empty:
+        return
+    o["status"] = [f"{s_} · en attente MES" if n in mes.holds else s_
+                   for n, s_ in zip(o.order_number, o.status)]
     units = pd.DataFrame(mes.units)
     disc = mes.discrepancy()
     ecart = disc.groupby("order_number").ecart.apply(lambda s: s.abs().sum()) if not disc.empty else {}
@@ -334,6 +439,34 @@ def page_dashboard() -> None:
             "start_date": "Début prévu", "end_date": "Fin prévue",
         })
     if can_edit:
+        h1, h2 = st.columns(2)
+        with h1.expander("⏸ Mettre en attente / reprendre un OF"):
+            hof = st.selectbox("OF", list(o.order_number), key="hold_of")
+            if hof in mes.holds:
+                st.caption(f"En attente : {mes.holds[hof]}")
+                if st.button("Reprendre l'OF", key="unhold"):
+                    mes.release_hold(hof)
+                    mes.log(USER["login"], f"Reprise de l'OF {hof}")
+                    rerun()
+            else:
+                why = st.text_input("Motif", key="hold_reason",
+                                    placeholder="ex. attente de composants")
+                if st.button("Mettre en attente", key="hold"):
+                    mes.hold(hof, why or "Sans motif")
+                    mes.log(USER["login"], f"OF {hof} mis en attente : {why}")
+                    flash(f"OF {hof} en attente : ses unités n'apparaissent plus aux postes.",
+                          "warning")
+                    rerun()
+        with h2.expander("⬆ Confirmation globale d'un OF (CO15)"):
+            st.caption("Pour un OF non suivi unité par unité dans le MES.")
+            cof = st.selectbox("OF", list(o.order_number), key="conf_of")
+            cq = st.number_input("Quantité bonne", 1, 10_000, 1, key="conf_qty")
+            cf = st.checkbox("Confirmation finale", key="conf_final")
+            if st.button("Confirmer dans SAP", key="conf_btn"):
+                res = mes.confirm_order(cof, cq, cf)
+                mes.log(USER["login"], f"Confirmation globale OF {cof} : {cq}")
+                flash(res, "info")
+                rerun()
         changed = [(n, p) for n, p in zip(edited.order_number, edited["priorité"])
                    if p != mes.priority(n)]
         for n, p in changed:
@@ -434,8 +567,10 @@ def page_workstation() -> None:
                     unsafe_allow_html=True)
     new_state = m2.selectbox("Nouvel état", core.MACHINE_STATES, key=f"ms_{wc}",
                              label_visibility="collapsed")
+    ms_reason = m2.text_input("Motif (facultatif)", key=f"msr_{wc}",
+                              placeholder="ex. changement d'outil", label_visibility="collapsed")
     if m3.button("Changer l'état", key=f"msb_{wc}", width="stretch"):
-        mes.set_machine_state(wc, new_state, name)
+        mes.set_machine_state(wc, new_state, name, ms_reason)
         mes.log(USER["login"], f"État {core.WC_NAME[wc]} : {new_state}")
         flash(f"État du poste {core.WC_NAME[wc]} : {new_state}.", "info")
         rerun()
@@ -511,6 +646,11 @@ def page_workstation() -> None:
                         rerun()
             else:
                 b.caption(f"Démarré à {s.debut:%H:%M:%S} · source : {s.source}")
+                std = float(routing.loc[s.operation, "duree_std_min"])
+                el = (datetime.now() - s.debut).total_seconds() / 60
+                a.progress(min(el / std, 1.0),
+                           text=f"Temps : {el:.1f} / {std:.0f} min"
+                           + (" · dépassement" if el > std else ""))
                 if b.button("■ Terminer", key=f"end_{key}", width="stretch",
                             type="primary"):
                     res = mes.finish_step(s.unit_id, s.operation)
@@ -610,6 +750,19 @@ def page_oee() -> None:
         fig.update_layout(height=260, margin=dict(t=40, b=10), yaxis_title=None,
                           legend_title=None)
         st.plotly_chart(fig, width="stretch")
+    st.subheader("TRS par poste (14 jours)")
+    hc = st.columns(len(core.WORK_CENTERS))
+    for col, wc in zip(hc, core.WORK_CENTERS.code):
+        k = core.oee(STATE['history'][STATE['history'].poste == wc])
+        ev = mes.machine_state(wc)
+        with col.container(border=True):
+            st.markdown(f"**{core.WC_NAME[wc]}** · {wc}  " + (chip(ev["etat"], core.STATE_COLORS[ev["etat"]]) if ev else ""),
+                        unsafe_allow_html=True)
+            st.metric("TRS", fmt_pct(k["TRS"]))
+            for f in ["Disponibilité", "Performance", "Qualité"]:
+                st.progress(min(float(k[f]), 1.0), text=f"{f} · {fmt_pct(k[f])}")
+    with st.expander("Journal des événements machine (50 derniers)"):
+        st.dataframe(mes.machine_events_log(), hide_index=True, width="stretch")
     st.subheader("Historique : 14 jours")
     st.latex(r"TRS = \frac{t_{marche}}{t_{requis}} \times "
              r"\frac{N_{total} \times t_{cycle}}{t_{marche}} \times \frac{N_{bonnes}}{N_{total}}")
@@ -715,7 +868,42 @@ def page_quality() -> None:
     c[3].metric("Cpk couple pédales", f"{cpk:.2f}" if cpk else "—",
                 help="Cpk ≥ 1,33 : procédé capable.")
 
-    tab1, tab2, tab3 = st.tabs(["Cartes de contrôle", "Pareto des défauts", "Non-conformités"])
+    tab1, tab2, tab3, tab4 = st.tabs(["Cartes de contrôle", "Pareto des défauts",
+                                      "Non-conformités", "Inspection libre"])
+    with tab4:
+        fi = pd.DataFrame(mes.free_inspections)
+        k = st.columns(3)
+        k[0].metric("Inspections", len(fi))
+        k[1].metric("Conformes", int((fi.resultat == "Conforme").sum()) if not fi.empty else 0)
+        k[2].metric("Non conformes", int((fi.resultat == "Non conforme").sum()) if not fi.empty else 0)
+        l, r = st.columns([3, 2])
+        with r.form("free_insp"):
+            st.markdown("**Nouvelle inspection**")
+            of_list = list(mes.orders.order_number) if not mes.orders.empty else []
+            f_of = st.selectbox("OF", of_list)
+            f_car = st.text_input("Caractéristique", placeholder="ex. Diamètre du tube (mm)")
+            x1, x2, x3 = st.columns(3)
+            f_min = x1.number_input("Min", value=None, format="%.3f")
+            f_max = x2.number_input("Max", value=None, format="%.3f")
+            f_val = x3.number_input("Mesure", value=0.0, format="%.3f")
+            f_def = st.number_input("Quantité défectueuse", 0, 10_000, 0)
+            f_notes = st.text_area("Notes")
+            if st.form_submit_button("Enregistrer l'inspection", type="primary"):
+                if not f_of or not f_car:
+                    st.error("Choisissez un OF et une caractéristique.")
+                else:
+                    res = mes.add_inspection(f_of, f_car, f_min, f_max, f_val, f_def,
+                                             f_notes, USER["name"])
+                    flash(f"Inspection enregistrée : {res}.",
+                          "success" if res == "Conforme" else "warning")
+                    rerun()
+        if fi.empty:
+            l.info("Aucune inspection libre. Le résultat est calculé à partir des limites "
+                   "min/max et de la quantité défectueuse.")
+        else:
+            fi = fi.iloc[::-1].copy()
+            fi["resultat"] = fi.resultat.map(lambda r: ("🟢 " if r == "Conforme" else "🔴 ") + r)
+            l.dataframe(fi, hide_index=True, width="stretch")
     with tab1:
         st.caption("Carte des valeurs individuelles (I-MR). Historique simulé de 14 jours + "
                    "contrôles saisis pendant la session. Points rouges : hors limites de "
@@ -956,6 +1144,7 @@ contexte de l'industrie 4.0* (ÉTS, 2026).
 
 
 {
+    "Vue d'ensemble": page_overview,
     "Tableau de bord des OF": page_dashboard,
     "Lancement des OF": page_launch,
     "Poste de travail": page_workstation,

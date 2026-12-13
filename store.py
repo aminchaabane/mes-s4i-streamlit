@@ -15,7 +15,7 @@ import threading
 from pathlib import Path
 
 DEFAULT_PATH = Path(os.environ.get("MES_STATE_PATH", Path(__file__).parent / "data" / "mes_state.pkl"))
-VERSION = 3  # à incrémenter quand la structure de l'état change
+VERSION = 4  # à incrémenter quand la structure de l'état change
 
 
 class Store:

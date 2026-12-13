@@ -10,12 +10,13 @@ sans aucun système externe.
 ## Écrans
 | Écran | Rôle |
 | --- | --- |
-| Tableau de bord des OF | Planificateur : OF lus dans SAP, statut, avancement, écart atelier/SAP |
+| Vue d'ensemble | Indicateurs de l'usine, OF prioritaires, état des postes, état du lien SAP |
+| Tableau de bord des OF | Lecture filtrée depuis SAP (dates, poste), recherche, priorités, mise en attente, confirmation globale (CO15), écart atelier/SAP |
 | Lancement des OF | Superviseur : éclatement d'un OF en unités sérialisées |
 | Poste de travail | Opérateur (badge) : instructions de travail, démarrer/terminer, contrôle qualité avec mesures et codes de défaut, déclaration d'arrêt, appel andon |
 | Vue de ligne | Andon : état des postes, appels andon à prendre en charge, avancement de chaque unité |
-| Performance TRS | TRS/OEE, Pareto des arrêts (historique + arrêts déclarés), temps réels vs gamme |
-| Qualité | Cartes de contrôle I-MR, Cpk, Pareto des défauts, traitement des non-conformités |
+| Performance TRS | Disponibilité du jour (journal machine), cartes TRS par poste, journal des événements, Pareto des arrêts, temps réels vs gamme |
+| Qualité | Cartes de contrôle I-MR, Cpk, Pareto des défauts, non-conformités, inspection libre (min/max/mesure) |
 | Rapports et exports | Production par heure, activité par poste et opérateur, 8 exports CSV |
 | Traçabilité | Généalogie unité ↔ composants ↔ lots, recherche aval par lot |
 | Supervision de l'intégration | File d'envoi idempotente (OK/ERREUR/REFUS), rapprochement, confirmations et mouvements SAP |
