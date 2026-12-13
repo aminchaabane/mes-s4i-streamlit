@@ -12,11 +12,17 @@ sans aucun système externe.
 | --- | --- |
 | Tableau de bord des OF | Planificateur : OF lus dans SAP, statut, avancement, écart atelier/SAP |
 | Lancement des OF | Superviseur : éclatement d'un OF en unités sérialisées |
-| Poste de travail | Opérateur (badge) : démarrer/terminer, contrôle qualité avec mesures et codes de défaut |
-| Vue de ligne | Andon : état des postes, avancement de chaque unité |
-| Performance TRS | TRS/OEE, Pareto des arrêts, temps réels vs gamme |
+| Poste de travail | Opérateur (badge) : instructions de travail, démarrer/terminer, contrôle qualité avec mesures et codes de défaut, déclaration d'arrêt, appel andon |
+| Vue de ligne | Andon : état des postes, appels andon à prendre en charge, avancement de chaque unité |
+| Performance TRS | TRS/OEE, Pareto des arrêts (historique + arrêts déclarés), temps réels vs gamme |
+| Qualité | Cartes de contrôle I-MR, Cpk, Pareto des défauts, traitement des non-conformités |
+| Rapports et exports | Production par heure, activité par poste et opérateur, 8 exports CSV |
 | Traçabilité | Généalogie unité ↔ composants ↔ lots, recherche aval par lot |
 | Supervision de l'intégration | File d'envoi idempotente (OK/ERREUR/REFUS), rapprochement, confirmations et mouvements SAP |
+
+Un bandeau d'alertes signale les problèmes (synchronisation SAP, envois en erreur, andon,
+non-conformités ouvertes, composants manquants). L'écran *Lancement des OF* peut produire d'un
+clic toutes les unités d'un OF (mode simulation seulement).
 
 La barre latérale contient un simulateur SAP (CO01, libération, TECO, panne du SAP Gateway).
 

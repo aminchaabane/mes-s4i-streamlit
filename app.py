@@ -50,6 +50,7 @@ def init_state(reset: bool = False) -> None:
     if reset or "mes" not in st.session_state:
         st.session_state.mes = build_real() if REAL_MODE else core.build_demo()
         st.session_state.history, st.session_state.downtimes = core.simulate_history()
+        st.session_state.qc_history = core.simulate_inspections()
         st.session_state.flash = None
 
 
@@ -75,7 +76,9 @@ PAGES = [
     "Poste de travail",
     "Vue de ligne",
     "Performance TRS",
+    "Qualité",
     "Traçabilité",
+    "Rapports et exports",
     "Supervision de l'intégration",
     "À propos",
 ]
@@ -157,6 +160,12 @@ if st.session_state.flash:
     getattr(st, kind)(msg)
     st.session_state.flash = None
 
+ALERTS = mes.alerts()
+if ALERTS:
+    with st.expander(f"🔔 {len(ALERTS)} alerte(s)", expanded=any(k == "error" for k, _ in ALERTS)):
+        for kind, msg in ALERTS:
+            getattr(st, kind)(msg)
+
 
 # ---------------------------------------------------------------------------
 # Écrans
@@ -229,6 +238,20 @@ def page_launch() -> None:
         not_rel = o[o.status == "CRTD"]
         if not not_rel.empty:
             st.caption("Non libérés dans SAP (CRTD) : " + ", ".join(not_rel.order_number))
+        running = sorted({u["order_number"] for u in mes.units if u["etat"] == "En cours"})
+        st.subheader("Simuler la production")
+        if REAL_MODE:
+            st.caption("Désactivé en mode SAP réel : la simulation enverrait des "
+                       "confirmations à SAP.")
+        elif running:
+            sim_of = st.selectbox("OF en cours", running, key="sim_of")
+            nc_rate = st.slider("Taux de non-conformité au contrôle", 0.0, 0.5, 0.1, 0.05)
+            if st.button("▶▶ Produire toutes les unités restantes", type="primary"):
+                flash(mes.simulate_run(sim_of, nc_rate=nc_rate) + " Synchronisez pour "
+                      "voir les quantités SAP à jour.", "info")
+                st.rerun()
+        else:
+            st.caption("Lancez un OF pour pouvoir simuler sa production.")
     with right:
         st.subheader("Composants de la nomenclature (par unité)")
         st.dataframe(core.BOM, hide_index=True, width="stretch")
@@ -255,6 +278,24 @@ def page_workstation() -> None:
         return
     st.success(f"Connecté : {name} · poste {core.WC_NAME[wc]}")
 
+    t1, t2 = st.columns(2)
+    with t1.popover("🛑 Déclarer un arrêt", width="stretch"):
+        with st.form(f"down_{wc}"):
+            cause = st.selectbox("Cause", core.DOWNTIME_CAUSES)
+            minutes = st.number_input("Durée (min)", 1, 480, 10)
+            comment = st.text_input("Commentaire")
+            if st.form_submit_button("Enregistrer l'arrêt", type="primary"):
+                mes.declare_downtime(wc, cause, minutes, name, comment)
+                flash(f"Arrêt de {minutes} min enregistré ({cause}). Il compte dans le TRS.",
+                      "warning")
+                st.rerun()
+    with t2.popover("🚨 Appel andon", width="stretch"):
+        reason = st.selectbox("Motif", core.ANDON_REASONS, key=f"andon_r_{wc}")
+        if st.button("Envoyer l'appel", key=f"andon_{wc}", type="primary"):
+            mes.call_andon(wc, reason, name)
+            flash(f"Appel andon envoyé : {reason}. Le superviseur est alerté.", "error")
+            st.rerun()
+
     q = mes.queue_for(wc)
     if q.empty:
         st.info("Aucune unité disponible à ce poste. Une unité n'apparaît que lorsque "
@@ -268,6 +309,10 @@ def page_workstation() -> None:
             a.markdown(f"**{routing.loc[s.operation, 'description']}** — durée standard "
                        f"{routing.loc[s.operation, 'duree_std_min']} min")
             a.caption(f"OF {s.OF} · état : {s.status}")
+            with a.expander("📋 Instructions de travail"):
+                for i, line in enumerate(core.WORK_INSTRUCTIONS.get(s.operation, []), 1):
+                    st.markdown(f"{i}. {line}")
+                st.caption("⚠️ " + core.SAFETY_NOTE)
             key = f"{s.unit_id}_{s.operation}"
             if s.status == "A faire":
                 if b.button("▶ Démarrer", key=f"start_{key}", width="stretch",
@@ -280,14 +325,16 @@ def page_workstation() -> None:
                     st.rerun()
             elif s.operation == core.QC_OPERATION:
                 with b.form(f"qc_{key}"):
-                    torque = st.number_input("Couple de serrage pédales (N·m)", 20.0, 50.0, 35.0)
-                    brake = st.number_input("Distance de freinage à 20 km/h (m)", 1.0, 10.0, 4.2)
+                    torque = st.number_input("Couple de serrage pédales (N·m) · 30 à 45",
+                                             20.0, 50.0, 37.5)
+                    brake = st.number_input("Distance de freinage à 20 km/h (m) · max 6",
+                                            1.0, 10.0, 4.2)
                     verdict = st.radio("Verdict", ["Conforme", "Non conforme"], horizontal=True)
                     defect = st.selectbox("Code de défaut (si non conforme)",
                                           list(core.DEFECT_CODES),
                                           format_func=lambda d: f"{d} – {core.DEFECT_CODES[d]}")
                     if st.form_submit_button("Valider le contrôle", type="primary"):
-                        auto_nc = torque < 30 or brake > 6
+                        auto_nc = torque < 30 or torque > 45 or brake > 6
                         ok = verdict == "Conforme" and not auto_nc
                         res = mes.finish_step(s.unit_id, s.operation, conforming=ok,
                                               defect=None if ok else defect,
@@ -329,6 +376,17 @@ def page_line() -> None:
             st.write(f"File : {len(q)} unité(s)")
             last = h[(h.poste == wc.code) & (h.date == h.date.max())]
             st.metric("TRS dernier jour", fmt_pct(core.oee(last)["TRS"]))
+    open_calls = [c for c in mes.andon_calls if c["statut"] == "Ouvert"]
+    if open_calls:
+        st.subheader("🚨 Appels andon ouverts")
+        for c in open_calls:
+            a, b = st.columns([4, 1])
+            waited = int((datetime.now() - c["appel_le"]).total_seconds() // 60)
+            a.error(f"{core.WC_NAME.get(c['poste'], c['poste'])} · {c['motif']} · "
+                    f"{c['operateur']} · depuis {waited} min")
+            if b.button("Prendre en charge", key=f"ack_{c['id']}"):
+                mes.acknowledge_andon(c["id"])
+                st.rerun()
     units = pd.DataFrame(mes.units)
     if units.empty:
         return
@@ -350,6 +408,11 @@ def page_oee() -> None:
     st.caption("Historique simulé de 14 jours (2 équipes de 450 min). En production, ces "
                "données viendraient des états machine (OPC UA / MQTT) et des étapes du MES.")
     h, dt = st.session_state.history, st.session_state.downtimes
+    if mes.downtimes:
+        live = pd.DataFrame(mes.downtimes)[["date", "equipe", "poste", "cause", "duree_min"]]
+        dt = pd.concat([dt, live], ignore_index=True)
+        st.caption(f"Inclut {len(live)} arrêt(s) déclaré(s) aux postes pendant cette session "
+                   "(Pareto).")
     c1, c2 = st.columns(2)
     wcs = c1.multiselect("Postes", list(core.WORK_CENTERS.code), default=list(core.WORK_CENTERS.code),
                          format_func=lambda c: core.WC_NAME[c])
@@ -450,6 +513,142 @@ def page_trace() -> None:
         st.dataframe(pd.DataFrame(insp), hide_index=True, width="stretch")
 
 
+def page_quality() -> None:
+    st.header("Qualité")
+    hist = st.session_state.qc_history
+    live = pd.DataFrame(mes.inspections)
+    data = pd.concat([hist, live], ignore_index=True) if not live.empty else hist
+    data = data.dropna(subset=["couple_Nm"]).sort_values("horodatage")
+    total = len(data)
+    nc = int((data.verdict == "Non conforme").sum())
+    c = st.columns(4)
+    c[0].metric("Unités contrôlées", total)
+    c[1].metric("Taux de conformité", fmt_pct(1 - nc / total) if total else "—")
+    c[2].metric("Non-conformités ouvertes",
+                sum(n["statut"] == "Ouverte" for n in mes.nonconformities))
+    cpk = core.capability(data.couple_Nm, 30, 45)
+    c[3].metric("Cpk couple pédales", f"{cpk:.2f}" if cpk else "—",
+                help="Cpk ≥ 1,33 : procédé capable.")
+
+    tab1, tab2, tab3 = st.tabs(["Cartes de contrôle", "Pareto des défauts", "Non-conformités"])
+    with tab1:
+        st.caption("Carte des valeurs individuelles (I-MR). Historique simulé de 14 jours + "
+                   "contrôles saisis pendant la session. Points rouges : hors limites de "
+                   "contrôle ou de spécification.")
+        for key, spec in core.QC_SPECS.items():
+            v = data[key].astype(float).reset_index(drop=True)
+            lim = core.control_limits(v)
+            out = (v > lim["lcs"]) | (v < lim["lci"])
+            if spec["usl"] is not None:
+                out |= v > spec["usl"]
+            if spec["lsl"] is not None:
+                out |= v < spec["lsl"]
+            fig = go.Figure()
+            fig.add_scatter(x=data.horodatage, y=v, mode="lines+markers", name="Mesure",
+                            marker=dict(color=["#d62728" if o else "#1f6feb" for o in out]))
+            fig.add_hline(y=lim["moyenne"], line_color="gray", annotation_text="Moyenne")
+            fig.add_hline(y=lim["lcs"], line_dash="dash", line_color="orange",
+                          annotation_text="LCS")
+            fig.add_hline(y=lim["lci"], line_dash="dash", line_color="orange",
+                          annotation_text="LCI")
+            if spec["usl"] is not None:
+                fig.add_hline(y=spec["usl"], line_color="#d62728", annotation_text="LSS")
+            if spec["lsl"] is not None:
+                fig.add_hline(y=spec["lsl"], line_color="#d62728", annotation_text="LIS")
+            fig.update_layout(title=spec["label"], height=320, showlegend=False,
+                              margin=dict(t=40, b=20))
+            st.plotly_chart(fig, width="stretch")
+            last8 = v.tail(8)
+            if len(last8) == 8 and ((last8 > lim["moyenne"]).all() or (last8 < lim["moyenne"]).all()):
+                st.warning(f"{spec['label']} : 8 points consécutifs du même côté de la "
+                           "moyenne, dérive probable du procédé.")
+    with tab2:
+        d = data[data.defaut.notna()]
+        if d.empty:
+            st.info("Aucun défaut enregistré.")
+        else:
+            p = d.defaut.value_counts().rename_axis("code").reset_index(name="nombre")
+            p["défaut"] = p.code.map(lambda x: f"{x} – {core.DEFECT_CODES.get(x, '')}")
+            p["cumul"] = p.nombre.cumsum() / p.nombre.sum()
+            fig = go.Figure()
+            fig.add_bar(x=p["défaut"], y=p.nombre, name="Nombre")
+            fig.add_scatter(x=p["défaut"], y=p.cumul, yaxis="y2", name="Cumul",
+                            mode="lines+markers")
+            fig.update_layout(title="Pareto des défauts", yaxis2=dict(
+                overlaying="y", side="right", tickformat=".0%", range=[0, 1.05]),
+                legend=dict(orientation="h"))
+            st.plotly_chart(fig, width="stretch")
+    with tab3:
+        if not mes.nonconformities:
+            st.info("Aucune non-conformité dans cette session. Déclarez une unité non "
+                    "conforme au poste Contrôle qualité.")
+        for n in mes.nonconformities[::-1]:
+            with st.container(border=True):
+                a, b = st.columns([3, 2])
+                a.markdown(f"**{n['nc_id']}** · unité {n['unit_id']} · OF {n['OF']}")
+                a.write(f"{n['defaut']} – {n['libelle']} · détectée le "
+                        f"{n['detectee_le']:%Y-%m-%d %H:%M} par {n['operateur']}")
+                if n["statut"] == "Ouverte":
+                    with b.form(f"nc_{n['nc_id']}"):
+                        dec = st.selectbox("Décision", ["Rebut", "Retouche",
+                                                        "Dérogation", "Retour fournisseur"])
+                        com = st.text_input("Analyse / action corrective")
+                        if st.form_submit_button("Clôturer"):
+                            mes.close_nc(n["nc_id"], dec, com)
+                            st.rerun()
+                else:
+                    b.success(f"Clôturée · {n['decision']}")
+                    if n["commentaire"]:
+                        b.caption(n["commentaire"])
+
+
+def page_reports() -> None:
+    st.header("Rapports et exports")
+    steps = pd.DataFrame(mes.steps.values())
+    done = steps[steps.status == "Termine"].dropna(subset=["fin"]) if not steps.empty else steps
+    st.subheader("Production par heure (unités terminées à la dernière opération)")
+    if done.empty:
+        st.info("Aucune étape terminée.")
+    else:
+        last = done[done.operation == core.LAST_OPERATION].copy()
+        if last.empty:
+            st.caption("Aucune unité n'a encore atteint l'opération finale.")
+        else:
+            last["heure"] = pd.to_datetime(last.fin).dt.floor("h")
+            per_h = last.groupby("heure").size().rename("unités").reset_index()
+            fig = px.bar(per_h, x="heure", y="unités", title="Sorties de ligne par heure")
+            st.plotly_chart(fig, width="stretch")
+        ops = done.copy()
+        ops["poste"] = ops.poste.map(core.WC_NAME)
+        ops["duree_min"] = (pd.to_datetime(ops.fin) - pd.to_datetime(ops.debut)).dt.total_seconds() / 60
+        by_op = ops.groupby(["poste", "operateur"]).agg(
+            etapes=("operation", "count"), duree_moy_min=("duree_min", "mean")).reset_index()
+        st.subheader("Activité par poste et par opérateur")
+        st.dataframe(by_op, hide_index=True, width="stretch",
+                     column_config={"duree_moy_min": st.column_config.NumberColumn(
+                         "Durée moyenne (min)", format="%.2f")})
+
+    st.subheader("Exports CSV")
+    def csv(df: pd.DataFrame) -> bytes:
+        return df.to_csv(index=False).encode("utf-8-sig")
+    exports = {
+        "ordres_fabrication.csv": mes.orders,
+        "etapes_atelier.csv": steps,
+        "unites.csv": pd.DataFrame(mes.units),
+        "controles_qualite.csv": pd.DataFrame(mes.inspections),
+        "non_conformites.csv": pd.DataFrame(mes.nonconformities),
+        "arrets_declares.csv": pd.DataFrame(mes.downtimes),
+        "genealogie.csv": pd.DataFrame(mes.genealogy),
+        "file_envoi_sap.csv": pd.DataFrame(
+            [{**{k: v for k, v in m.items() if k != "payload"}, **m["payload"]}
+             for m in mes.outbound]),
+    }
+    cols = st.columns(4)
+    for i, (fname, df) in enumerate(exports.items()):
+        cols[i % 4].download_button(f"⬇ {fname} ({len(df)})", csv(df), file_name=fname,
+                                    mime="text/csv", disabled=df.empty, width="stretch")
+
+
 def page_integration() -> None:
     st.header("Supervision de l'intégration SAP")
     st.caption("Principe « stocker puis transmettre » : l'étape est terminée dans le MES avant "
@@ -518,7 +717,9 @@ contexte de l'industrie 4.0* (ÉTS, 2026).
   PACK1000, unités sérialisées, ordre de gamme imposé, rebut au contrôle qualité, séparation
   état métier / état de transmission, refus HTTP 400 non retentés.
 - **Ajouts de la proposition MES** : clé d'idempotence, mouvements de stock 261/101,
-  généalogie par lot, connexion par badge, plans de contrôle, TRS, vue andon, rapprochement.
+  généalogie par lot, connexion par badge, instructions de travail, plans de contrôle avec
+  cartes MSP et Cpk, gestion des non-conformités, déclaration d'arrêts, appels andon, TRS,
+  alertes, rapports et exports CSV, simulateur de production.
 
 **Scénarios à essayer**
 1. Créer un OF dans le simulateur SAP, synchroniser, puis le lancer.
@@ -528,6 +729,10 @@ contexte de l'industrie 4.0* (ÉTS, 2026).
 4. Au poste Contrôle qualité, déclarer une unité non conforme : elle sort de la ligne et SAP
    reçoit le rebut.
 5. Faire un TECO dans SAP puis terminer une opération : SAP refuse (HTTP 400, REFUS).
+6. Dans *Lancement des OF*, produire d'un clic toutes les unités d'un OF, puis consulter
+   *Qualité* (cartes de contrôle, Pareto, non-conformités) et *Rapports et exports*.
+7. Au poste, déclarer un arrêt (il entre dans le Pareto du TRS) ou lancer un appel andon
+   (alerte en haut de page et sur la *Vue de ligne*).
 """)
 
 
@@ -537,7 +742,9 @@ contexte de l'industrie 4.0* (ÉTS, 2026).
     "Poste de travail": page_workstation,
     "Vue de ligne": page_line,
     "Performance TRS": page_oee,
+    "Qualité": page_quality,
     "Traçabilité": page_trace,
+    "Rapports et exports": page_reports,
     "Supervision de l'intégration": page_integration,
     "À propos": page_about,
 }[page]()

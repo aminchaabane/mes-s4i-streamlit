@@ -87,6 +87,35 @@ OPERATORS = {
     "1004": ("K. Benali", ["PACK1000"]),
 }
 
+# Limites de contrôle du poste qualité (opération 0080)
+QC_SPECS = {
+    "couple_Nm": {"label": "Couple de serrage des pédales (N·m)", "lsl": 30.0, "usl": 45.0,
+                  "cible": 37.5},
+    "freinage_m": {"label": "Distance de freinage à 20 km/h (m)", "lsl": None, "usl": 6.0,
+                   "cible": 4.0},
+}
+
+WORK_INSTRUCTIONS = {
+    "0010": ["Prélever le kit de composants de l'OF", "Scanner le lot du cadre et des roues",
+             "Vérifier l'absence de dommage visuel"],
+    "0020": ["Insérer la tige de selle (repère minimum)", "Serrer le collier à 6 N·m"],
+    "0030": ["Monter le guidon, aligner avec la roue avant", "Serrer la potence à 8 N·m"],
+    "0040": ["Monter le dérailleur sur la patte", "Régler les butées haute et basse"],
+    "0050": ["Monter les roues avant et arrière", "Installer et tendre la chaîne"],
+    "0060": ["Monter les étriers", "Régler la tension des câbles", "Vérifier le jeu des leviers"],
+    "0070": ["Visser la pédale droite (filet normal) et gauche (filet inversé)",
+             "Couple cible 37,5 N·m"],
+    "0080": ["Mesurer le couple des pédales", "Essai de freinage sur banc à 20 km/h",
+             "Inspection visuelle du cadre"],
+    "0090": ["Démonter pédales et guidon pour l'emballage", "Protéger le cadre"],
+    "0100": ["Placer le vélo dans le carton", "Coller l'étiquette avec le numéro de série"],
+    "0110": ["Déposer le carton en zone de stockage", "Scanner l'emplacement"],
+}
+SAFETY_NOTE = "Port des lunettes et des gants obligatoire au poste."
+
+ANDON_REASONS = ["Manque de composants", "Problème qualité", "Panne équipement",
+                 "Besoin d'aide", "Sécurité"]
+
 DOWNTIME_CAUSES = [
     "Manque de composants",
     "Réglage / changement de série",
@@ -242,6 +271,9 @@ class Mes:
     inspections: list = field(default_factory=list)
     updates_log: list = field(default_factory=list)
     heartbeat: dict = field(default_factory=dict)
+    downtimes: list = field(default_factory=list)
+    andon_calls: list = field(default_factory=list)
+    nonconformities: list = field(default_factory=list)
 
     # --- synchronisation SAP → MES -------------------------------------------
     def sync(self, max_retries: int = 20) -> str:
@@ -316,15 +348,17 @@ class Mes:
                 break  # seule la première étape non terminée compte
         return pd.DataFrame(rows)
 
-    def start_step(self, unit_id: str, op: str, operator: str, source: str = "Écran") -> None:
+    def start_step(self, unit_id: str, op: str, operator: str, source: str = "Écran",
+                   at: datetime | None = None) -> None:
         st = self.steps[(unit_id, op)]
-        st.update(status="En cours", debut=now(), operateur=operator, source=source)
+        st.update(status="En cours", debut=at or now(), operateur=operator, source=source)
 
     def finish_step(self, unit_id: str, op: str, conforming: bool = True,
-                    defect: str | None = None, measures: dict | None = None) -> str:
+                    defect: str | None = None, measures: dict | None = None,
+                    at: datetime | None = None, send: bool = True) -> str:
         st = self.steps[(unit_id, op)]
         unit = next(u for u in self.units if u["unit_id"] == unit_id)
-        st["fin"] = now()
+        st["fin"] = at or now()
         if st["debut"] is None:
             st["debut"] = st["fin"]
         good, scrap = (1, 0) if conforming else (0, 1)
@@ -335,6 +369,13 @@ class Mes:
                                      "operateur": st["operateur"],
                                      "verdict": "Conforme" if conforming else "Non conforme",
                                      "defaut": defect, **(measures or {})})
+            if not conforming:
+                self.nonconformities.append({
+                    "nc_id": f"NC-{len(self.nonconformities) + 1:04d}", "unit_id": unit_id,
+                    "OF": unit["order_number"], "defaut": defect,
+                    "libelle": DEFECT_CODES.get(defect, ""), "detectee_le": st["fin"],
+                    "operateur": st["operateur"], "statut": "Ouverte", "decision": None,
+                    "commentaire": ""})
         # 1) on termine d'abord dans la base MES, 2) on met en file, 3) envoi immédiat
         self._enqueue("CONF_OPERATION", {
             "order_number": unit["order_number"], "operation": op, "good": good,
@@ -365,7 +406,7 @@ class Mes:
             self._enqueue("GOODS_MVT", {"mvt": "101", "order_number": unit["order_number"],
                                         "material": unit["material"], "qty": 1,
                                         "batch": unit_id})
-        return self.send_pending(limit=50)
+        return self.send_pending(limit=50) if send else "En file d'envoi"
 
     # --- file d'envoi « stocker puis transmettre » -----------------------------
     def _enqueue(self, kind: str, payload: dict) -> None:
@@ -408,6 +449,108 @@ class Mes:
             self._send(m)
         return len(todo)
 
+    # --- arrêts, andon, non-conformités -------------------------------------------
+    def declare_downtime(self, work_center: str, cause: str, minutes: int, operator: str,
+                         comment: str = "") -> None:
+        self.downtimes.append({"date": now().date(), "horodatage": now(), "equipe": shift_of(now()),
+                               "poste": work_center, "cause": cause, "duree_min": int(minutes),
+                               "operateur": operator, "commentaire": comment})
+
+    def call_andon(self, work_center: str, reason: str, operator: str) -> None:
+        self.andon_calls.append({"id": len(self.andon_calls) + 1, "poste": work_center,
+                                 "motif": reason, "operateur": operator, "appel_le": now(),
+                                 "statut": "Ouvert", "pris_en_charge_le": None})
+
+    def acknowledge_andon(self, call_id: int) -> None:
+        for c in self.andon_calls:
+            if c["id"] == call_id:
+                c.update(statut="Pris en charge", pris_en_charge_le=now())
+
+    def close_nc(self, nc_id: str, decision: str, comment: str) -> None:
+        for nc in self.nonconformities:
+            if nc["nc_id"] == nc_id:
+                nc.update(statut="Clôturée", decision=decision, commentaire=comment)
+
+    # --- simulation d'un quart de production ---------------------------------------
+    def simulate_run(self, order_number: str, nc_rate: float = 0.1, seed: int | None = None,
+                     operators: dict | None = None) -> str:
+        """Exécute toutes les étapes restantes des unités lancées d'un OF, avec des
+        durées tirées autour des durées standard et un taux de non-conformité."""
+        rng = random.Random(seed)
+        names = operators or {"ASSY1000": "A. Tremblay", "INSP1000": "S. Roy",
+                              "PACK1000": "K. Benali"}
+        units = [u for u in self.units if u["order_number"] == order_number
+                 and u["etat"] == "En cours"]
+        if not units:
+            return "Aucune unité en cours pour cet OF."
+        std = ROUTING.set_index("operation").duree_std_min
+        total_min = sum(std) * len(units) * 1.2
+        clock = now() - timedelta(minutes=total_min)
+        done = scrap = 0
+        for u in units:
+            for op in ROUTING.operation:
+                st = self.steps[(u["unit_id"], op)]
+                if st["status"] in ("Termine", "Rebut", "Annule"):
+                    continue
+                start = clock if st["status"] == "A faire" else (st["debut"] or clock)
+                end = start + timedelta(minutes=float(std[op]) * rng.uniform(0.8, 1.35))
+                clock = end + timedelta(seconds=rng.randint(10, 90))
+                if st["status"] == "A faire":
+                    self.start_step(u["unit_id"], op, names[st["poste"]], at=start)
+                if op == QC_OPERATION:
+                    torque = rng.gauss(37.5, 2.6)
+                    brake = rng.gauss(4.2, 0.6)
+                    defect = None
+                    if rng.random() < nc_rate:
+                        defect = rng.choice(list(DEFECT_CODES))
+                        if defect == "D01":
+                            brake = rng.uniform(6.1, 7.5)
+                    ok = defect is None and torque >= 30 and brake <= 6
+                    if not ok and defect is None:
+                        defect = "D01" if brake > 6 else "D04"
+                    self.finish_step(u["unit_id"], op, conforming=ok, defect=defect,
+                                     measures={"couple_Nm": round(torque, 1),
+                                               "freinage_m": round(brake, 2)},
+                                     at=end, send=False)
+                    if not ok:
+                        scrap += 1
+                        break
+                else:
+                    self.finish_step(u["unit_id"], op, at=end, send=False)
+            else:
+                done += 1
+        sent = self.send_pending(limit=10_000)
+        return f"{done} unité(s) terminée(s), {scrap} rebutée(s). {sent}"
+
+    # --- alertes -----------------------------------------------------------------
+    def alerts(self) -> list[tuple[str, str]]:
+        out = []
+        hb = self.heartbeat
+        if not hb or hb.get("result") != "OK":
+            out.append(("error", "Synchronisation SAP en échec : "
+                        + (hb.get("detail", "jamais exécutée") if hb else "jamais exécutée")))
+        elif (now() - hb["last_run"]).total_seconds() > 300:
+            out.append(("warning", "Aucune synchronisation SAP depuis plus de 5 minutes."))
+        err = sum(m["etat"] == "ERREUR" for m in self.outbound)
+        if err:
+            out.append(("warning", f"{err} message(s) en ERREUR dans la file d'envoi vers SAP."))
+        ref = sum(m["etat"] == "REFUS" for m in self.outbound)
+        if ref:
+            out.append(("warning", f"{ref} message(s) refusé(s) par SAP à analyser."))
+        andon = [c for c in self.andon_calls if c["statut"] == "Ouvert"]
+        for c in andon:
+            out.append(("error", f"Andon au poste {WC_NAME.get(c['poste'], c['poste'])} : "
+                                 f"{c['motif']} ({c['operateur']}, {c['appel_le']:%H:%M})"))
+        nc = sum(n["statut"] == "Ouverte" for n in self.nonconformities)
+        if nc:
+            out.append(("info", f"{nc} non-conformité(s) ouverte(s) en attente de décision."))
+        if not self.orders.empty and "status_text" in self.orders:
+            mspt = self.orders[self.orders.status_text.str.contains("MSPT", na=False)]
+            if not mspt.empty:
+                out.append(("info", "Composants manquants (MSPT) dans SAP pour l'OF "
+                                    + ", ".join(mspt.order_number) + "."))
+        return out
+
     # --- indicateurs --------------------------------------------------------------
     def discrepancy(self) -> pd.DataFrame:
         """Écart atelier/SAP par OF et opération (bonnes + rebut)."""
@@ -432,6 +575,51 @@ class Mes:
 # ---------------------------------------------------------------------------
 # Historique simulé pour le TRS (7 jours, 2 équipes de 8 h)
 # ---------------------------------------------------------------------------
+def shift_of(t: datetime) -> str:
+    return "Jour" if 6 <= t.hour < 15 else ("Soir" if 15 <= t.hour < 24 else "Nuit")
+
+
+def simulate_inspections(n: int = 80, seed: int = 7) -> pd.DataFrame:
+    """Historique de mesures au poste qualité pour les cartes de contrôle."""
+    rng = random.Random(seed)
+    start = now() - timedelta(days=14)
+    rows = []
+    for i in range(n):
+        drift = 0.04 * max(0, i - 55)  # dérive progressive en fin de période
+        torque = rng.gauss(37.5 + drift * 3, 2.4)
+        brake = rng.gauss(4.1 + drift, 0.55)
+        defect = None
+        if brake > 6:
+            defect = "D01"
+        elif rng.random() < 0.05:
+            defect = rng.choices(list(DEFECT_CODES), weights=[0, 4, 3, 2, 1])[0]
+        rows.append({"unit_id": f"HIST-{i + 1:03d}", "horodatage": start + timedelta(hours=4 * i),
+                     "operateur": rng.choice(["S. Roy", "L. Martin"]),
+                     "verdict": "Non conforme" if defect else "Conforme", "defaut": defect,
+                     "couple_Nm": round(torque, 1), "freinage_m": round(brake, 2)})
+    return pd.DataFrame(rows)
+
+
+def control_limits(values: pd.Series) -> dict:
+    """Carte des valeurs individuelles (I-MR) : limites à ±2,66 × MR moyen."""
+    mean = values.mean()
+    mr = values.diff().abs().mean()
+    return {"moyenne": mean, "lcs": mean + 2.66 * mr, "lci": mean - 2.66 * mr,
+            "sigma": mr / 1.128}
+
+
+def capability(values: pd.Series, lsl: float | None, usl: float | None) -> float | None:
+    sigma = values.std()
+    if not sigma:
+        return None
+    c = []
+    if usl is not None:
+        c.append((usl - values.mean()) / (3 * sigma))
+    if lsl is not None:
+        c.append((values.mean() - lsl) / (3 * sigma))
+    return min(c) if c else None
+
+
 def simulate_history(days: int = 14, seed: int = 34) -> tuple[pd.DataFrame, pd.DataFrame]:
     rng = random.Random(seed)
     shifts = []
